@@ -28,8 +28,6 @@ const Config = lp.Config;
 const script = lp.script;
 const Command = lp.script.Command;
 const Schema = lp.script.Schema;
-const Recorder = lp.script.Recorder;
-const Verifier = lp.script.Verifier;
 const Credentials = zenai.provider.Credentials;
 
 const App = @import("../App.zig");
@@ -79,31 +77,6 @@ const default_system_prompt = script.driver_guidance ++
     \\  and say which.
 ;
 
-const self_heal_prompt_prefix =
-    \\A PandaScript command failed during replay. The command that failed was:
-    \\
-;
-
-const self_heal_prompt_page_state =
-    \\
-    \\The current page URL is:
-    \\
-;
-
-const self_heal_prompt_instructions =
-    \\
-    \\IMPORTANT:
-    \\- Do NOT navigate away from the current page. The page is already loaded and
-    \\  contains the element you need — the selector just needs to be fixed.
-    \\- Use the tree or interactiveElements tools WITHOUT a url parameter to inspect
-    \\  the current page, find the correct selector, and execute the equivalent action.
-    \\- If the action is blocked by a popup, cookie banner, or surprise modal,
-    \\  handle it first (e.g., click "Accept") before executing the fixed command.
-    \\- ONLY fix the failed command and handle immediate blockers. STOP immediately
-    \\  once the intent of the original command is achieved.
-    \\  The script will continue executing the remaining commands after the heal.
-;
-
 const login_prompt =
     \\Find the login form on the current page. Fill in the credentials using
     \\$LP_* placeholders — the substitution happens inside the Lightpanda
@@ -149,39 +122,16 @@ browser: lp.Browser,
 session: *lp.Session,
 node_registry: CDPNode.Registry,
 terminal: Terminal,
-verifier: Verifier,
-recorder: ?Recorder,
 messages: std.ArrayList(zenai.provider.Message),
 message_arena: std.heap.ArenaAllocator,
 model: []u8,
 system_prompt: []const u8,
-script_file: ?[]const u8,
-self_heal: bool,
-interactive: bool,
 one_shot_task: ?[]const u8,
 one_shot_attachments: ?[]const []const u8,
 cancel_requested: std.atomic.Value(bool) = .init(false),
 synthetic_tool_call_id: u32 = 0,
 
 pub fn init(allocator: std.mem.Allocator, app: *App, opts: Config.Agent) !*Agent {
-    if (opts.task != null and opts.script_file != null) {
-        log.fatal(.app, "conflicting flags", .{
-            .hint = "--task runs a one-shot turn; drop the positional script or drop --task",
-        });
-        return error.ConflictingFlags;
-    }
-    if (opts.task != null and opts.interactive) {
-        log.fatal(.app, "conflicting flags", .{
-            .hint = "--task is one-shot and exits; drop --interactive or drop --task",
-        });
-        return error.ConflictingFlags;
-    }
-    if (opts.self_heal and opts.script_file == null) {
-        log.fatal(.app, "self-heal needs a script", .{
-            .hint = "--self-heal rewrites a recorded .lp on drift; pass a script path",
-        });
-        return error.ConflictingFlags;
-    }
     if (opts.no_llm and opts.provider != null) {
         log.warn(.app, "ignoring --provider", .{ .reason = "--no-llm takes precedence" });
     }
@@ -190,24 +140,18 @@ pub fn init(allocator: std.mem.Allocator, app: *App, opts: Config.Agent) !*Agent
     }
 
     const is_one_shot = opts.task != null;
-    const will_repl = !is_one_shot and (opts.interactive or opts.script_file == null);
+    const will_repl = !is_one_shot;
 
     // Basic-mode REPL (no LLM) must be opted into via --no-llm. Without it,
     // the REPL accepts natural language and an absent API key would only
-    // surface at the first non-PandaScript line — too late to be useful.
-    // Pure replay (`agent <script>.lp`) stays allowed: no REPL, no LLM needed.
-    const requires_llm = is_one_shot or opts.self_heal or opts.pick_model or (will_repl and !opts.no_llm);
+    // surface at the first non-slash-command line — too late to be useful.
+    const requires_llm = is_one_shot or opts.pick_model or (will_repl and !opts.no_llm);
 
-    // Skip resolve when --no-llm forces no client, or no mode could use one
-    // (pure replay) — otherwise resolve prints "No API key detected" for a
-    // run that does not need one.
     const llm: ?Credentials = if (opts.no_llm or !requires_llm) null else try resolveCredentials(opts);
 
     if (llm == null and requires_llm) {
         if (opts.no_llm) {
             std.debug.print("--no-llm forbids LLM use; drop it to run this mode.\n", .{});
-        } else if (opts.self_heal) {
-            std.debug.print("--self-heal needs an LLM — set an API key.\n", .{});
         } else if (opts.pick_model) {
             std.debug.print("--pick-model needs an LLM — set an API key.\n", .{});
         }
@@ -233,10 +177,6 @@ pub fn init(allocator: std.mem.Allocator, app: *App, opts: Config.Agent) !*Agent
 
     const history_path: ?[:0]const u8 = if (will_repl) ".lp-history" else null;
 
-    // `-i <file>` means "replay then grow this file"; a script path alone is
-    // pure replay and must not be mutated.
-    const recorder_path: ?[]const u8 = if (opts.interactive) opts.script_file else null;
-
     self.* = .{
         .allocator = allocator,
         .ai_client = null,
@@ -245,15 +185,10 @@ pub fn init(allocator: std.mem.Allocator, app: *App, opts: Config.Agent) !*Agent
         .session = undefined,
         .node_registry = CDPNode.Registry.init(allocator),
         .terminal = .init(allocator, history_path, Config.agentVerbosity(opts), will_repl),
-        .verifier = undefined,
-        .recorder = null,
         .messages = .empty,
         .message_arena = .init(allocator),
         .model = model,
         .system_prompt = opts.system_prompt orelse default_system_prompt,
-        .script_file = opts.script_file,
-        .self_heal = opts.self_heal,
-        .interactive = opts.interactive,
         .one_shot_task = opts.task,
         .one_shot_attachments = if (opts.attach.items.len == 0) null else opts.attach.items,
     };
@@ -268,7 +203,6 @@ pub fn init(allocator: std.mem.Allocator, app: *App, opts: Config.Agent) !*Agent
 
     self.session = try self.browser.newSession(notification);
     self.session.cancel_hook = .{ .context = @ptrCast(self), .check = checkCancel };
-    self.verifier = .{ .session = self.session, .node_registry = &self.node_registry };
 
     self.ai_client = if (llm) |l| switch (l.provider) {
         inline else => |tag| blk: {
@@ -293,21 +227,11 @@ pub fn init(allocator: std.mem.Allocator, app: *App, opts: Config.Agent) !*Agent
 
     if (will_repl) self.terminal.attachCompleter();
 
-    if (recorder_path) |p| {
-        if (Recorder.init(allocator, std.fs.cwd(), p)) |r| {
-            self.recorder = r;
-            self.terminal.printInfo("recording to {s}", .{r.path});
-        } else |err| {
-            self.terminal.printError("recording disabled: {s}", .{@errorName(err)});
-        }
-    }
-
     return self;
 }
 
 pub fn deinit(self: *Agent) void {
     self.terminal.uninstallLogSink();
-    if (self.recorder) |*r| r.deinit();
     self.terminal.deinit();
     self.message_arena.deinit();
     self.messages.deinit(self.allocator);
@@ -389,11 +313,10 @@ fn drainCancellation(self: *Agent, baseline: usize) error{UserCancelled} {
 }
 
 /// One agent turn: the prompt sent to the model, plus optional context
-/// (a recorder comment to write before the turn, file attachments to bundle
-/// into the first user message, and a display label used in error output).
+/// (file attachments to bundle into the first user message, and a display
+/// label used in error output).
 pub const TurnInput = struct {
     prompt: []const u8,
-    record_comment: ?[]const u8 = null,
     attachments: ?[]const []const u8 = null,
     label: []const u8 = "Request",
 };
@@ -404,10 +327,6 @@ pub fn run(self: *Agent) bool {
         .prompt = task,
         .attachments = self.one_shot_attachments,
     });
-    if (self.script_file) |path| {
-        const script_ok = self.runScript(path);
-        if (!self.interactive) return script_ok;
-    }
     self.runRepl();
     return true;
 }
@@ -440,7 +359,7 @@ fn runRepl(self: *Agent) void {
     if (self.ai_client) |ai_client| {
         self.terminal.printDimmed("Provider: {s}, Model: {s}", .{ @tagName(std.meta.activeTag(ai_client)), self.model });
     } else {
-        self.terminal.printDimmed("Basic REPL (--no-llm) — PandaScript only.", .{});
+        self.terminal.printDimmed("Basic REPL (--no-llm) — slash commands only.", .{});
         self.terminal.printDimmed("Drop --no-llm and set an API key (ANTHROPIC_API_KEY, OPENAI_API_KEY, or GOOGLE_API_KEY) to enable natural-language, /login, and /acceptCookies.", .{});
     }
 
@@ -476,7 +395,7 @@ fn runRepl(self: *Agent) void {
                     self.terminal.printError("Basic REPL (--no-llm) accepts only slash commands. Try /help, or drop --no-llm and set an API key (ANTHROPIC_API_KEY, OPENAI_API_KEY, or GOOGLE_API_KEY) to enable natural-language prompts.", .{});
                     continue :repl;
                 }
-                _ = self.runTurn(.{ .prompt = line, .record_comment = line });
+                _ = self.runTurn(.{ .prompt = line });
                 continue :repl;
             },
             else => |e| {
@@ -496,14 +415,13 @@ fn runRepl(self: *Agent) void {
             .login, .acceptCookies => {
                 const label: []const u8 = if (cmd == .login) "/login" else "/acceptCookies";
                 const prompt = if (cmd == .login) login_prompt else accept_cookies_prompt;
-                _ = self.runTurn(.{ .prompt = prompt, .record_comment = line, .label = label });
+                _ = self.runTurn(.{ .prompt = prompt, .label = label });
             },
             .tool_call => |tc| {
                 self.terminal.beginTool(tc.name(), slash_split.?.rest);
                 const result = self.runCommand(aa, cmd);
                 self.terminal.endTool();
                 self.printCommandResult(cmd, result);
-                if (self.recorder) |*r| r.record(cmd);
                 self.recordSlashToolCall(trimmed, tc.name(), tc.args, result) catch |err| {
                     self.terminal.printWarning("LLM conversation out of sync (/{s}: {s}); next prompt may not see this action", .{ tc.name(), @errorName(err) });
                 };
@@ -514,9 +432,8 @@ fn runRepl(self: *Agent) void {
     self.terminal.printInfo("Goodbye!", .{});
 }
 
-/// Handle a meta slash command (/quit, /help, /verbosity). These aren't part
-/// of PandaScript — they're REPL-only and never recorded. Returns `true` if
-/// the user asked to quit.
+/// Handle a meta slash command (/quit, /help, /verbosity) — REPL-only,
+/// not browser tool calls. Returns `true` if the user asked to quit.
 fn handleMeta(self: *Agent, arena: std.mem.Allocator, meta: *const SlashCommand.MetaCommand, rest: []const u8) bool {
     switch (meta.tag) {
         .quit => return true,
@@ -626,8 +543,6 @@ fn firstSentence(text: []const u8) []const u8 {
     return text;
 }
 
-const Replacement = script.Replacement;
-
 /// Caller contract: `cmd` must be `.tool_call` — `.comment`, `.login`, and
 /// `.acceptCookies` are filtered upstream because they have no tool mapping.
 fn runCommand(self: *Agent, arena: std.mem.Allocator, cmd: Command) browser_tools.ToolResult {
@@ -660,180 +575,6 @@ fn printCommandResult(self: *Agent, cmd: Command, result: browser_tools.ToolResu
     }
     self.terminal.printToolOutcome(tc.name(), result.text, result.is_error);
 }
-
-fn runScript(self: *Agent, path: []const u8) bool {
-    self.terminal.printInfo("Running script: {s}", .{path});
-
-    var script_arena: std.heap.ArenaAllocator = .init(self.allocator);
-    defer script_arena.deinit();
-    const sa = script_arena.allocator();
-
-    const content = std.fs.cwd().readFileAlloc(sa, path, 10 * 1024 * 1024) catch |err| {
-        self.terminal.printError("Failed to read script '{s}': {s}", .{ path, @errorName(err) });
-        return false;
-    };
-
-    var iter: script.Iterator = .init(sa, content);
-    var last_comment: ?[]const u8 = null;
-    var replacements: std.ArrayList(Replacement) = .empty;
-
-    while (true) {
-        const entry = (iter.next() catch |err| {
-            self.terminal.printError("line {d}: {s} parsing script", .{ iter.line_num, @errorName(err) });
-            self.flushReplacements(path, content, replacements.items);
-            return false;
-        }) orelse break;
-        switch (entry.command) {
-            .comment => {
-                // `#` prefix lines preceding a recorded action are the
-                // natural-language prompt that produced it — kept for
-                // self-heal context.
-                if (entry.opener_line.len > 2 and entry.opener_line[0] == '#') {
-                    last_comment = std.mem.trim(u8, entry.opener_line[1..], &std.ascii.whitespace);
-                }
-                continue;
-            },
-            .login, .acceptCookies => {
-                if (self.ai_client == null) {
-                    self.terminal.printError("line {d}: {s} requires --provider", .{
-                        entry.line_num,
-                        entry.opener_line,
-                    });
-                    self.flushReplacements(path, content, replacements.items);
-                    return false;
-                }
-                const prompt = if (entry.command == .login) login_prompt else accept_cookies_prompt;
-                const text = self.processUserMessage(.{ .prompt = prompt }) catch |err| {
-                    self.terminal.printError("line {d}: {s} failed: {s}", .{
-                        entry.line_num,
-                        entry.opener_line,
-                        @errorName(err),
-                    });
-                    self.flushReplacements(path, content, replacements.items);
-                    return false;
-                };
-                if (text) |t| self.terminal.printAssistant(t);
-                self.pruneMessages();
-            },
-            .tool_call => {
-                self.terminal.printInfo("[{d}] {s}", .{ entry.line_num, entry.opener_line });
-                switch (self.runActionEntry(sa, entry, last_comment)) {
-                    .ok => {},
-                    .healed => |r| replacements.append(sa, r) catch |err| {
-                        self.flushReplacements(path, content, replacements.items);
-                        self.terminal.printError(
-                            "line {d}: out of memory recording heal: {s}",
-                            .{ entry.line_num, @errorName(err) },
-                        );
-                        return false;
-                    },
-                    .fail => {
-                        self.flushReplacements(path, content, replacements.items);
-                        return false;
-                    },
-                }
-            },
-        }
-    }
-
-    self.flushReplacements(path, content, replacements.items);
-    self.terminal.printInfo("Script completed.", .{});
-    return true;
-}
-
-const ActionOutcome = union(enum) {
-    ok,
-    healed: Replacement,
-    /// The per-line error has already been printed; caller must not re-report.
-    fail,
-};
-
-/// Execute one action-style script entry, including post-execution
-/// verification, transient-failure retry, and LLM self-heal escalation.
-fn runActionEntry(self: *Agent, sa: std.mem.Allocator, entry: script.Iterator.Entry, last_comment: ?[]const u8) ActionOutcome {
-    var cmd_arena: std.heap.ArenaAllocator = .init(self.allocator);
-    defer cmd_arena.deinit();
-    const ca = cmd_arena.allocator();
-
-    const result = self.runCommand(ca, entry.command);
-    self.printCommandResult(entry.command, result);
-
-    const verification: Verifier.VerifyResult = if (!result.is_error and self.self_heal)
-        self.verifier.verify(ca, entry.command)
-    else
-        .inconclusive;
-
-    if (!result.is_error and verification != .failed) return .ok;
-
-    if (self.self_heal and self.ai_client != null) {
-        // Verification-only failures often resolve with a brief wait
-        // (animations, lazy-load); skip the LLM round-trip when they do.
-        if (!result.is_error and entry.command.isRetryable() and self.retryCommand(ca, entry.command)) {
-            return .ok;
-        }
-
-        const msg = if (result.is_error)
-            "Command failed, attempting self-healing..."
-        else
-            "Command succeeded but verification failed, attempting self-healing...";
-        self.terminal.printInfo("{s}", .{msg});
-
-        const reason: ?[]const u8 = switch (verification) {
-            .failed => |r| r,
-            .passed, .inconclusive => null,
-        };
-        // For multi-line blocks (`/eval '''…'''`, `/extract '''…'''`) the
-        // opener alone is useless to the LLM — feed it the full block body.
-        const failed_text = std.mem.trimRight(u8, entry.raw_span, &std.ascii.whitespace);
-        if (self.attemptSelfHeal(sa, failed_text, reason, last_comment)) |healed_cmds| {
-            const replacement = script.formatHealReplacement(sa, entry.raw_span, entry.opener_line, .{ .cmds = healed_cmds }) catch |err| {
-                self.terminal.printError(
-                    "line {d}: failed to record heal: {s} (script left unchanged)",
-                    .{ entry.line_num, @errorName(err) },
-                );
-                return .fail;
-            };
-            return .{ .healed = replacement };
-        }
-    }
-    self.terminal.printError("line {d}: command failed: {s}", .{
-        entry.line_num,
-        entry.opener_line,
-    });
-    return .fail;
-}
-
-/// Re-run a verification-failed command with bounded backoff. Returns true
-/// once both execution and verification pass, false after 3 attempts.
-fn retryCommand(self: *Agent, ca: std.mem.Allocator, cmd: Command) bool {
-    for (0..3) |i| {
-        std.Thread.sleep((500 + i * 250) * std.time.ns_per_ms);
-        self.terminal.printInfo("Retrying command...", .{});
-        const retry_result = self.runCommand(ca, cmd);
-        if (retry_result.is_error) continue;
-        if (self.verifier.verify(ca, cmd) == .failed) continue;
-        self.printCommandResult(cmd, retry_result);
-        return true;
-    }
-    return false;
-}
-
-fn flushReplacements(self: *Agent, path: []const u8, content: []const u8, replacements: []const Replacement) void {
-    if (replacements.len == 0) return;
-    script.writeAtomic(self.allocator, std.fs.cwd(), path, content, replacements) catch |err| {
-        self.terminal.printError(
-            "Failed to update script {s}: {s} {s}",
-            .{ path, @errorName(err), script.writeAtomicErrorTail(err) },
-        );
-        return;
-    };
-    self.terminal.printInfo(
-        "Script updated with {d} healed command(s); backup at {s}.bak",
-        .{ replacements.len, path },
-    );
-}
-
-const self_heal_max_attempts = 3;
 
 fn ensureSystemPrompt(self: *Agent) !void {
     if (self.messages.items.len == 0) {
@@ -924,120 +665,18 @@ fn pruneMessages(self: *Agent) void {
     self.message_arena = new_arena;
 }
 
-/// Runs a single LLM turn, captures the commands it called without recording
-/// them — so the caller can splice healed commands into the script directly.
-fn runHealTurn(self: *Agent, arena: std.mem.Allocator, prompt: []const u8) ![]Command {
-    const provider_client = self.ai_client orelse return error.NoAiClient;
-    const ma = self.message_arena.allocator();
-
-    try self.ensureSystemPrompt();
-
-    try self.messages.append(self.allocator, .{
-        .role = .user,
-        .content = try ma.dupe(u8, prompt),
-    });
-
-    self.terminal.spinner.start();
-    var result = provider_client.runTools(
-        self.model,
-        &self.messages,
-        self.allocator,
-        ma,
-        .{ .context = @ptrCast(self), .callFn = handleToolCall },
-        .{
-            .tools = globalTools(),
-            .max_tool_calls = 4,
-            .max_tokens = 4096,
-            .tool_choice = .auto,
-        },
-    ) catch |err| {
-        self.terminal.spinner.cancel();
-        log.err(.app, "AI API error", .{ .err = err });
-        return error.ApiError;
-    };
-    self.terminal.spinner.stop();
-    defer result.deinit();
-
-    var cmds: std.ArrayList(Command) = .empty;
-    for (result.tool_calls_made) |tc| {
-        if (tc.is_error) continue;
-        const tool = std.meta.stringToEnum(BrowserTool, tc.name) orelse continue;
-        // `result.deinit()` (deferred above) frees the args arena before the
-        // caller formats `cmds`; deep-copy into `arena` to outlive it.
-        const owned_args = if (tc.arguments) |v| try zenai.json.dupeValue(arena, v) else null;
-        const cmd = Command.fromToolCall(tool, owned_args);
-        if (!cmd.canHeal()) {
-            self.terminal.printInfo(
-                "self-heal: ignoring {s} (navigation and eval are not allowed during heal)",
-                .{tc.name},
-            );
-            continue;
-        }
-        try cmds.append(arena, cmd);
-    }
-
-    if (result.text) |text| {
-        self.terminal.printAssistant(text);
-    }
-
-    return cmds.toOwnedSlice(arena);
-}
-
-fn attemptSelfHeal(self: *Agent, arena: std.mem.Allocator, failed_command: []const u8, verify_context: ?[]const u8, context_comment: ?[]const u8) ?[]Command {
-    // Build the prompt in `arena` (the caller's per-replay arena), not in
-    // `message_arena`. The prompt is re-used across attempts, so it must
-    // survive arena rebuilds done between failed attempts.
-    var aw: std.Io.Writer.Allocating = .init(arena);
-    aw.writer.print("{s}{s}{s}{s}", .{
-        self_heal_prompt_prefix,
-        failed_command,
-        self_heal_prompt_page_state,
-        browser_tools.currentUrlOrPlaceholder(self.session),
-    }) catch return null;
-    if (context_comment) |c|
-        aw.writer.print("\n\nThe original user request that generated this command was:\n{s}", .{c}) catch return null;
-    if (verify_context) |ctx|
-        aw.writer.print("\n\nVerification detected a problem:\n{s}", .{ctx}) catch return null;
-    aw.writer.writeAll(self_heal_prompt_instructions) catch return null;
-    const prompt = aw.written();
-
-    // Save message count so we can roll back between attempts — each failed
-    // heal turn would otherwise accumulate in context, confusing the next try.
-    const msg_baseline = self.messages.items.len;
-
-    var attempt: u8 = 0;
-    while (attempt < self_heal_max_attempts) : (attempt += 1) {
-        const cmds = self.runHealTurn(arena, prompt) catch |err| {
-            self.terminal.printError("self-heal attempt {d}/{d} failed: {s}", .{
-                attempt + 1,
-                self_heal_max_attempts,
-                @errorName(err),
-            });
-            self.rollbackMessages(msg_baseline);
-            continue;
-        };
-        if (cmds.len > 0) {
-            self.pruneMessages();
-            return cmds;
-        }
-        self.rollbackMessages(msg_baseline);
-        break;
-    }
-    return null;
-}
-
 /// Shrink `self.messages` back to `baseline` and rebuild the arena. Used
-/// after a failed turn (API error, self-heal attempt, synthesis) so the
-/// next turn doesn't replay the dropped messages and the arena doesn't
-/// accumulate their bytes.
+/// after a failed turn (API error, synthesis fallback) so the next turn
+/// doesn't replay the dropped messages and the arena doesn't accumulate
+/// their bytes.
 fn rollbackMessages(self: *Agent, baseline: usize) void {
     self.messages.shrinkRetainingCapacity(baseline);
     self.rebuildMessageArena();
 }
 
 /// Rebuild `message_arena` keeping only the messages currently in
-/// `self.messages`. Used between failed self-heal attempts so the arena
-/// doesn't accumulate prompt/tool-output bytes from doomed turns.
+/// `self.messages`. Used after a rollback so the arena doesn't accumulate
+/// prompt/tool-output bytes from dropped turns.
 fn rebuildMessageArena(self: *Agent) void {
     const msgs = self.messages.items;
     if (msgs.len <= 1) {
@@ -1124,34 +763,6 @@ fn processUserMessage(self: *Agent, input: TurnInput) !?[]const u8 {
     defer result.deinit();
 
     if (result.cancelled) return self.drainCancellation(msg_baseline);
-
-    if (self.recorder) |*r| if (r.isActive()) {
-        // When the LLM tries multiple `extract` schemas in one turn, only the
-        // last successful one is the answer — earlier probes are noise.
-        var last_extract_idx: ?usize = null;
-        for (result.tool_calls_made, 0..) |tc, i| {
-            const t = std.meta.stringToEnum(BrowserTool, tc.name) orelse continue;
-            if (!tc.is_error and t == .extract) last_extract_idx = i;
-        }
-
-        var recorded_any = false;
-        for (result.tool_calls_made, 0..) |tc, i| {
-            if (tc.is_error) continue;
-            const tool = std.meta.stringToEnum(BrowserTool, tc.name) orelse continue;
-            if (last_extract_idx) |idx| if (tool == .extract and idx != i) continue;
-            const args = browser_tools.normalizeArgKeys(self.message_arena.allocator(), tool, tc.arguments) catch tc.arguments;
-            const cmd = Command.fromToolCall(tool, args);
-            if (!cmd.isRecorded()) continue;
-            if (!recorded_any) {
-                if (input.record_comment) |c| r.recordComment(c);
-                recorded_any = true;
-            }
-            r.record(cmd);
-        }
-        if (!r.isActive()) {
-            self.terminal.printError("recording disabled (write failed); see logs", .{});
-        }
-    };
 
     // Dupe into `message_arena` — RunToolsResult arenas are deinited below.
     const final_text: ?[]const u8 = blk: {
@@ -1344,9 +955,7 @@ pub fn listModels(allocator: std.mem.Allocator, opts: Config.Agent) !void {
         });
         return error.ConflictingFlags;
     }
-    if (opts.task != null or opts.self_heal or opts.interactive or
-        opts.script_file != null or opts.pick_model)
-    {
+    if (opts.task != null or opts.pick_model) {
         log.fatal(.app, "list-models is exclusive", .{
             .hint = "--list-models only takes --provider/--model/--base-url",
         });

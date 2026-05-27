@@ -183,6 +183,23 @@ fn run(allocator: Allocator, main_arena: Allocator) !void {
 
             app.network.run();
         },
+        .run => |opts| {
+            const script_path = opts.script_file orelse {
+                log.fatal(.app, "missing script argument", .{ .hint = "usage: lightpanda run <script.zig>" });
+                return args.printUsageAndExit(.run, false);
+            };
+            log.debug(.app, "startup", .{ .mode = "run", .script = script_path });
+
+            // Same V8-thread-affinity dance as fetch: Browser lives on the
+            // worker thread, main drives app.network.run().
+            var ft: FetchTerminator = .{};
+            try sighandler.on(FetchTerminator.terminate, .{&ft});
+
+            var worker_thread = try std.Thread.spawn(.{}, runScriptThread, .{ app, &ft, script_path });
+            defer worker_thread.join();
+
+            app.network.run();
+        },
         .agent => |opts| {
             log.info(.app, "starting agent", .{});
 
@@ -276,6 +293,25 @@ fn fetchThread(app: *App, ft: *FetchTerminator, url: [:0]const u8, fetch_opts: l
 
     lp.fetch(app, &browser, url, fetch_opts) catch |err| {
         log.fatal(.app, "fetch error", .{ .err = err, .url = url });
+    };
+}
+
+fn runScriptThread(app: *App, ft: *FetchTerminator, path: []const u8) void {
+    defer app.network.stop();
+
+    var browser: lp.Browser = undefined;
+    browser.init(app, .{}, null) catch |err| {
+        log.fatal(.app, "browser init error", .{ .err = err });
+        return;
+    };
+    defer browser.deinit();
+
+    ft.storeBrowser(&browser);
+    defer ft.releaseBrowser();
+
+    var stdout = std.fs.File.stdout().writer(&.{});
+    lp.runScript(app, &browser, path, &stdout.interface) catch |err| {
+        log.fatal(.app, "script error", .{ .err = err, .path = path });
     };
 }
 

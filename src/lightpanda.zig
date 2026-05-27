@@ -196,6 +196,54 @@ pub fn fetch(app: *App, browser: *Browser, url: [:0]const u8, opts: FetchOpts) !
     try writer.flush();
 }
 
+/// Run a Zig-DSL replay script (`lp run script.zig`) against a fresh
+/// session. Parses the file, walks the AST against the interpreter, and
+/// JSON-prints the `return` value to stdout. The script issues its own
+/// `goto` / navigation calls — there's nothing implicit here.
+pub fn runScript(app: *App, browser: *Browser, path: []const u8, writer: *std.Io.Writer) !void {
+    var arena: std.heap.ArenaAllocator = .init(app.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const source = try std.fs.cwd().readFileAlloc(aa, path, 10 * 1024 * 1024);
+
+    const notification = try Notification.init(app.allocator);
+    defer notification.deinit();
+
+    var session = try browser.newSession(notification);
+    defer browser.closeSession();
+
+    if (app.config.cookieFile()) |cookie_path| {
+        cookies.loadFromFile(session, cookie_path);
+    }
+    defer if (app.config.cookieJarFile()) |cookie_jar_path| {
+        cookies.saveToFile(&session.cookie_jar, cookie_jar_path);
+    };
+
+    var registry: CDPNode.Registry = .init(app.allocator);
+    defer registry.deinit();
+
+    var parsed = try script.zigscript.Script.parse(app.allocator, source);
+    defer parsed.deinit();
+
+    var host = script.zigscript.RealHost{ .session = session, .registry = &registry };
+    var vm = script.zigscript.Vm.init(app.allocator, host.asHost());
+    defer vm.deinit();
+
+    const result = vm.run(&parsed) catch |err| {
+        if (err == error.HostCallFailed) {
+            log.fatal(.app, "script failed", .{ .reason = host.last_error_text orelse "host call failed" });
+        }
+        return err;
+    };
+
+    if (result) |v| {
+        try std.json.Stringify.value(v, .{ .whitespace = .indent_2 }, writer);
+        try writer.writeByte('\n');
+        try writer.flush();
+    }
+}
+
 fn dumpContent(app: *App, mode: Config.DumpFormat, dump_opts: dump.Opts, frame: *Frame, writer: *std.Io.Writer) !void {
     switch (mode) {
         .html => try dump.root(frame.window._document, dump_opts, writer, frame),

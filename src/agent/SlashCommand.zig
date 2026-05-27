@@ -16,9 +16,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-//! REPL-only meta slash commands (`/help`, `/quit`, `/verbosity`). Meta
-//! commands aren't PandaScript — they're handled by `Agent.handleMeta`
-//! and never reach the recorder. PandaScript schema primitives live in
+//! REPL-only meta slash commands (`/help`, `/quit`, `/verbosity`),
+//! handled by `Agent.handleMeta`. Browser tool slash commands
+//! (`/click`, `/fill`, …) and their parsing primitives live in
 //! `lp.script.Schema`; consumers should import that directly.
 
 const std = @import("std");

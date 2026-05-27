@@ -40,15 +40,9 @@ pub const FieldType = enum { string, integer, number, boolean, other };
 pub const FieldEntry = struct {
     name: []const u8,
     field_type: FieldType,
-    /// Used by `Command.format` to omit `checked=true` when emitting `/setChecked`.
+    /// Schema's documented default for a boolean field; the parser fills
+    /// the value in when the slash-command syntax omits it.
     default_true: bool = false,
-
-    /// `backendNodeId` is ephemeral, never replayable. Boolean fields
-    /// matching the schema default are cosmetic noise.
-    pub fn skipForFormat(self: FieldEntry, v: std.json.Value) bool {
-        if (std.mem.eql(u8, self.name, "backendNodeId")) return true;
-        return v == .bool and v.bool and self.default_true;
-    }
 };
 
 /// REPL argument-syntax hint slot. `fragment` is pre-rendered as `<name>`
@@ -91,13 +85,6 @@ pub const Diag = struct {
 
 // --- Per-instance methods ---
 
-/// True when the tool can be addressed as `/<tool> '''<body>'''` —
-/// sole required field is a string AND no runtime locator needed.
-pub fn isMultiLineCapable(self: Schema) bool {
-    if (self.tool.needsLocator()) return false;
-    return self.required.len == 1 and self.fieldType(self.required[0]) == .string;
-}
-
 pub fn findField(self: Schema, key: []const u8) ?FieldEntry {
     for (self.fields) |f| {
         if (std.ascii.eqlIgnoreCase(f.name, key)) return f;
@@ -135,29 +122,6 @@ fn fieldType(self: Schema, key: []const u8) FieldType {
 fn isFieldDefaultTrue(self: Schema, key: []const u8) bool {
     if (self.findField(key)) |f| return f.default_true;
     return false;
-}
-
-/// `backendNodeId` is ephemeral, never replayable. Boolean fields
-/// matching the schema default are cosmetic noise.
-pub fn skipForFormat(self: Schema, key: []const u8, v: std.json.Value) bool {
-    if (self.findField(key)) |f| return f.skipForFormat(v);
-    return std.mem.eql(u8, key, "backendNodeId");
-}
-
-pub fn visibleArgCount(self: Schema, args: std.json.ObjectMap) usize {
-    var n: usize = 0;
-    for (self.fields) |f| {
-        const v = args.get(f.name) orelse continue;
-        if (f.skipForFormat(v)) continue;
-        n += 1;
-    }
-    return n;
-}
-
-pub fn isSinglePositional(self: Schema, args: std.json.ObjectMap) bool {
-    if (self.required.len != 1) return false;
-    const v = args.get(self.required[0]) orelse return false;
-    return v == .string;
 }
 
 /// Parse `rest` (args portion of a slash command) into a `std.json.Value`.
@@ -516,43 +480,6 @@ fn looksLikeKv(tok: []const u8) bool {
     return true;
 }
 
-// --- Recorder-side formatting primitives ---
-//
-// Counterparts to `parseValue` / `tokenize` above. Kept here so the
-// format → parse round-trip lives in one file.
-
-pub const QuoteType = enum {
-    triple_double,
-    triple_single,
-
-    pub fn fromLiteral(s: []const u8) ?QuoteType {
-        return if (s.len == 3) fromPrefix(s) else null;
-    }
-
-    fn fromPrefix(s: []const u8) ?QuoteType {
-        if (std.mem.startsWith(u8, s, "\"\"\"")) return .triple_double;
-        if (std.mem.startsWith(u8, s, "'''")) return .triple_single;
-        return null;
-    }
-
-    pub fn toLiteral(self: QuoteType) []const u8 {
-        return switch (self) {
-            .triple_double => "\"\"\"",
-            .triple_single => "'''",
-        };
-    }
-
-    /// Pick a triple-quote delimiter not appearing in `body`. Null when
-    /// both appear and neither can wrap unambiguously.
-    fn pickFor(body: []const u8) ?QuoteType {
-        const has_single = std.mem.indexOf(u8, body, "'''") != null;
-        const has_double = std.mem.indexOf(u8, body, "\"\"\"") != null;
-        if (has_single and has_double) return null;
-        if (has_single) return .triple_double;
-        return .triple_single;
-    }
-};
-
 /// True when `input` opens a `'''` or `"""` block that hasn't been closed
 /// yet. The REPL hinter/completer call this to silence arg ghost-text once
 /// the user is typing inside a multi-line body.
@@ -575,64 +502,6 @@ pub fn hasUnclosedTripleQuote(input: []const u8) bool {
     return open != null;
 }
 
-/// `body=true`: string is emitted as a `'''…'''` block (newlines OK).
-/// `body=false`: single-line kv quoting (no newlines representable).
-pub fn quotableInline(s: []const u8, body: bool) bool {
-    const has_triple_single = std.mem.indexOf(u8, s, "'''") != null;
-    const has_triple_double = std.mem.indexOf(u8, s, "\"\"\"") != null;
-    if (body) return !(has_triple_single and has_triple_double);
-    if (std.mem.indexOfScalar(u8, s, '\n') != null) return false;
-    const has_single = std.mem.indexOfScalar(u8, s, '\'') != null;
-    const has_double = std.mem.indexOfScalar(u8, s, '"') != null;
-    if (has_single and has_double) return !(has_triple_single and has_triple_double);
-    return true;
-}
-
-pub fn writeBodyString(writer: *std.Io.Writer, s: []const u8) (std.Io.Writer.Error || error{AmbiguousQuoting})!void {
-    if (std.mem.indexOfScalar(u8, s, '\n') != null) {
-        const q = (QuoteType.pickFor(s) orelse return error.AmbiguousQuoting).toLiteral();
-        try writer.writeAll(q);
-        try writer.writeByte('\n');
-        try writer.writeAll(s);
-        try writer.writeByte('\n');
-        try writer.writeAll(q);
-        return;
-    }
-    try writeQuoted(writer, s);
-}
-
-pub fn writeInlineValue(writer: *std.Io.Writer, v: std.json.Value) (std.Io.Writer.Error || error{AmbiguousQuoting})!void {
-    switch (v) {
-        .string => |s| try writeQuoted(writer, s),
-        .integer => |n| try writer.print("{d}", .{n}),
-        .float => |n| try writer.print("{d}", .{n}),
-        .bool => |b| try writer.writeAll(if (b) "true" else "false"),
-        .null => try writer.writeAll("null"),
-        else => std.json.Stringify.value(v, .{}, writer) catch return error.WriteFailed,
-    }
-}
-
-/// Caller must filter via `quotableInline` first; remaining ambiguous
-/// cases trap as `WriteFailed` so a stray path can't emit a broken line.
-fn writeQuoted(writer: *std.Io.Writer, s: []const u8) (std.Io.Writer.Error || error{AmbiguousQuoting})!void {
-    if (std.mem.indexOfScalar(u8, s, '\n') != null) return error.WriteFailed;
-
-    const has_single = std.mem.indexOfScalar(u8, s, '\'') != null;
-    const has_double = std.mem.indexOfScalar(u8, s, '"') != null;
-
-    if (has_single and has_double) {
-        const q = (QuoteType.pickFor(s) orelse return error.AmbiguousQuoting).toLiteral();
-        try writer.writeAll(q);
-        try writer.writeAll(s);
-        try writer.writeAll(q);
-        return;
-    }
-    const q: u8 = if (has_single) '"' else '\'';
-    try writer.writeByte(q);
-    try writer.writeAll(s);
-    try writer.writeByte(q);
-}
-
 // --- Tests ---
 
 const testing = @import("../testing.zig");
@@ -640,14 +509,7 @@ const testing = @import("../testing.zig");
 test "all: comptime tool defs reduce cleanly" {
     const schemas = Schema.all();
     try testing.expect(schemas.len == browser_tools.tool_defs.len);
-    const goto = Schema.find(schemas, "goto").?;
-    try testing.expect(goto.isMultiLineCapable());
-    try testing.expect(goto.tool.isRecorded());
-    const scroll = Schema.find(schemas, "scroll").?;
-    try testing.expect(!scroll.isMultiLineCapable());
-    try testing.expect(scroll.tool.isRecorded());
     const tree = Schema.find(schemas, "tree").?;
-    try testing.expect(!tree.tool.isRecorded());
     try testing.expect(tree.tool.producesData());
     const set_checked = Schema.find(schemas, "setChecked").?;
     var checked_default_true = false;

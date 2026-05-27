@@ -60,51 +60,12 @@ pub const Tool = enum {
     getCookies,
     getEnv,
 
-    /// State-mutating: surfaces in `.lp` recordings. Read-only tools
-    /// (queries, env probes) stay out so a replay doesn't bloat the script
-    /// with noise.
-    pub fn isRecorded(self: Tool) bool {
-        return switch (self) {
-            .goto, .eval, .extract, .click, .fill, .scroll, .waitForSelector, .waitForScript, .hover, .press, .selectOption, .setChecked => true,
-            .search, .markdown, .html, .links, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .findElement, .consoleLogs, .getUrl, .getCookies, .getEnv => false,
-        };
-    }
-
-    /// Safe target for the self-heal LLM to emit when a recorded step
-    /// fails. Only deterministic per-element actions; anything that depends
-    /// on prior page state or LLM judgment is excluded.
-    pub fn canHeal(self: Tool) bool {
-        return switch (self) {
-            .click, .fill, .scroll, .waitForSelector, .waitForScript, .hover, .press, .selectOption, .setChecked, .extract => true,
-            .goto, .search, .markdown, .html, .links, .eval, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .findElement, .consoleLogs, .getUrl, .getCookies, .getEnv => false,
-        };
-    }
-
-    /// Tool requires a target element (selector or backendNodeId) at
-    /// runtime even though the JSON schema marks both as optional. Used by
-    /// the recorder to skip lines that can't be replayed.
-    pub fn needsLocator(self: Tool) bool {
-        return switch (self) {
-            .click, .fill, .hover, .selectOption, .setChecked => true,
-            .goto, .search, .markdown, .html, .links, .eval, .extract, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .scroll, .waitForSelector, .waitForScript, .press, .findElement, .consoleLogs, .getUrl, .getCookies, .getEnv => false,
-        };
-    }
-
     /// Result is data the caller probably wants on stdout (extracted JSON,
     /// markdown, eval return value) rather than a status line on stderr.
     pub fn producesData(self: Tool) bool {
         return switch (self) {
             .search, .markdown, .html, .links, .eval, .extract, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .findElement, .consoleLogs, .getUrl, .getCookies, .getEnv => true,
             .goto, .click, .fill, .scroll, .waitForSelector, .waitForScript, .hover, .press, .selectOption, .setChecked => false,
-        };
-    }
-
-    /// Tool execution is retryable on element interaction failure (e.g. if
-    /// the element is detached, not visible yet, or covered).
-    pub fn isRetryable(self: Tool) bool {
-        return switch (self) {
-            .fill, .setChecked, .selectOption => true,
-            .goto, .search, .markdown, .html, .links, .eval, .extract, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .click, .scroll, .waitForSelector, .waitForScript, .hover, .press, .findElement, .consoleLogs, .getUrl, .getCookies, .getEnv => false,
         };
     }
 
@@ -201,7 +162,7 @@ pub const Tool = enum {
             },
             .extract => .{
                 .description =
-                \\Extract structured data via a JSON schema. The only tool whose result is recorded as an `/extract` PandaScript line (replay-friendly); answering from `markdown` content in chat is not. Schema is a JSON object literal passed as a string in `schema`. Each value picks what to lift:
+                \\Extract structured data via a JSON schema. Use this (rather than answering from `markdown` content in chat) whenever the task asks for specific values or lists — it's the deterministic path that survives in a saved `lp run` script. Schema is a JSON object literal passed as a string in `schema`. Each value picks what to lift:
                 \\  "<sel>"                                → first match's textContent.trim() (string|null)
                 \\  ""                                     → element's own textContent.trim() (only meaningful inside `fields`)
                 \\  ["<sel>"]                              → every match's text (string[])
@@ -513,12 +474,6 @@ pub const ToolError = error{
 pub const ToolResult = struct {
     text: []const u8,
     is_error: bool = false,
-
-    /// The text payload only when the tool succeeded; `null` on failure.
-    /// Convenient for callers (e.g. `Verifier`) that bail on any error.
-    pub fn okText(self: ToolResult) ?[]const u8 {
-        return if (self.is_error) null else self.text;
-    }
 };
 
 pub const GotoParams = struct {
@@ -1566,42 +1521,6 @@ pub fn substituteEnvVars(arena: std.mem.Allocator, input: []const u8) error{OutO
     if (last_copy == 0) return input;
     try result.appendSlice(arena, input[last_copy..]);
     return result.toOwnedSlice(arena);
-}
-
-/// Inverse of `substituteEnvVars`, used by the recorder so a credential the
-/// agent retyped as a literal doesn't leak into the recording. Values < 4
-/// chars are skipped to avoid false-positive substring matches.
-pub fn reverseSubstituteEnvVars(arena: std.mem.Allocator, input: []const u8) error{OutOfMemory}![]const u8 {
-    if (input.len < 4) return input;
-    const env_names = try lpEnvNames(arena);
-
-    // Iterate by value length descending. With two LP_* values where one is a
-    // substring of the other (both ≥4 chars so neither is filtered), name-order
-    // iteration would let the shorter value clobber part of the longer one
-    // before its full match is found, leaking a suffix into the recording.
-    const Pair = struct { name: []const u8, value: []const u8 };
-    var pairs: std.ArrayList(Pair) = .empty;
-    try pairs.ensureTotalCapacity(arena, env_names.len);
-    for (env_names) |name| {
-        const value = lookupLpEnv(name) orelse continue;
-        if (value.len < 4) continue;
-        pairs.appendAssumeCapacity(.{ .name = name, .value = value });
-    }
-    std.mem.sort(Pair, pairs.items, {}, struct {
-        fn lt(_: void, a: Pair, b: Pair) bool {
-            return a.value.len > b.value.len;
-        }
-    }.lt);
-
-    var current: []const u8 = input;
-    var changed = false;
-    for (pairs.items) |p| {
-        if (std.mem.indexOf(u8, current, p.value) == null) continue;
-        const placeholder = try std.fmt.allocPrint(arena, "${s}", .{p.name});
-        current = try std.mem.replaceOwned(u8, arena, current, p.value, placeholder);
-        changed = true;
-    }
-    return if (changed) current else input;
 }
 
 test "substituteEnvVars resolves LP_* vars" {

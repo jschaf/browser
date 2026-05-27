@@ -1,0 +1,1043 @@
+// Copyright (C) 2023-2026  Lightpanda (Selecy SAS)
+//
+// Francis Bouvier <francis@lightpanda.io>
+// Pierre Tachoire <pierre@lightpanda.io>
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+//! ZigScript: the Zig-syntax replay artifact for Lightpanda.
+//!
+//! A script is a sequence of Zig statements that drive the browser via a
+//! fixed set of host functions (goto, extract, click, …). We wrap the
+//! user's statements in a stub function before handing the buffer to
+//! `std.zig.Ast.parse`, then walk the resulting AST against a small
+//! interpreter. The Zig parser only does syntax; we never type-check.
+//!
+//! Surface includes: `const`/`var` declarations and field assignment;
+//! struct/array literals; `for (slice) |item|` with reference payload
+//! semantics (loop var aliases the array element so body mutations
+//! persist); `if`/`else`; `return`; member access; calls to host
+//! functions; the built-in `fmt(template, ...vals)` (since Zig's `++` is
+//! comptime-only). Everything else parses but the evaluator errors loudly.
+
+const std = @import("std");
+const lp = @import("lightpanda");
+const browser_tools = lp.tools;
+const BrowserTool = browser_tools.Tool;
+const Schema = @import("Schema.zig");
+const Ast = std.zig.Ast;
+
+const wrap_prefix = "pub fn __lp_script() void {\n";
+const wrap_suffix = "\n}\n";
+
+/// Dynamic value flavor. Aliased to `std.json.Value` so struct/array
+/// literals integrate with the existing extract pipeline (which already
+/// speaks JSON) at zero conversion cost.
+pub const Value = std.json.Value;
+
+pub const ParseError = error{
+    SyntaxError,
+} || std.mem.Allocator.Error;
+
+pub const RuntimeError = error{
+    UnsupportedSyntax,
+    UnknownIdentifier,
+    UnknownFunction,
+    BadArgCount,
+    BadArgType,
+    /// Member access on a non-object, or missing field.
+    BadFieldAccess,
+    /// Assignment target isn't a recognized lvalue (identifier or field
+    /// access).
+    InvalidAssignTarget,
+    /// `for (x) |…|` where `x` doesn't evaluate to an array.
+    NotIterable,
+    /// `if (cond)` where cond doesn't evaluate to a bool.
+    NotBoolean,
+    /// Comparison operator received types it doesn't know how to compare.
+    UncomparableTypes,
+    InvalidStringLiteral,
+    InvalidNumberLiteral,
+    /// A real-browser host fn (RealHost) failed inside `lp.tools.call`,
+    /// or its in-band `is_error` was true. Reason is propagated through
+    /// `RealHost.last_error_text`.
+    HostCallFailed,
+} || std.mem.Allocator.Error;
+
+pub const Script = struct {
+    allocator: std.mem.Allocator,
+    source: [:0]const u8,
+    ast: Ast,
+    body: Ast.Node.Index,
+
+    pub fn parse(allocator: std.mem.Allocator, user_source: []const u8) ParseError!Script {
+        const wrapped_len = wrap_prefix.len + user_source.len + wrap_suffix.len;
+        const buf = try allocator.allocSentinel(u8, wrapped_len, 0);
+        errdefer allocator.free(buf);
+        @memcpy(buf[0..wrap_prefix.len], wrap_prefix);
+        @memcpy(buf[wrap_prefix.len..][0..user_source.len], user_source);
+        @memcpy(buf[wrap_prefix.len + user_source.len ..][0..wrap_suffix.len], wrap_suffix);
+
+        var ast = try Ast.parse(allocator, buf, .zig);
+        errdefer ast.deinit(allocator);
+
+        if (ast.errors.len > 0) return error.SyntaxError;
+
+        const root_decls = ast.rootDecls();
+        std.debug.assert(root_decls.len == 1);
+        const fn_node = root_decls[0];
+        std.debug.assert(ast.nodeTag(fn_node) == .fn_decl);
+        const body = ast.nodeData(fn_node).node_and_node[1];
+
+        return .{
+            .allocator = allocator,
+            .source = buf,
+            .ast = ast,
+            .body = body,
+        };
+    }
+
+    pub fn deinit(self: *Script) void {
+        self.ast.deinit(self.allocator);
+        self.allocator.free(self.source);
+    }
+
+    /// Map a byte offset in the wrapped `source` back to the user's
+    /// original source. Returns 0 for anything inside the wrapper.
+    pub fn userOffset(_: *const Script, wrapped_offset: usize) usize {
+        if (wrapped_offset < wrap_prefix.len) return 0;
+        return wrapped_offset - wrap_prefix.len;
+    }
+};
+
+pub const Host = struct {
+    context: *anyopaque,
+    callFn: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, name: []const u8, args: []const Value) RuntimeError!Value,
+};
+
+/// Adapter that lets a DSL script drive a real Lightpanda browser
+/// session. Routes each host call through `lp.tools.call`, doing two
+/// pieces of impedance matching:
+///
+///   1. Argument shape. The DSL passes positional values; the existing
+///      tool surface expects a single JSON object whose fields match
+///      `Schema.required`. For single-required tools, a positional
+///      argument (e.g. `goto("https://x")`) is wrapped into
+///      `{ <required_field>: <arg> }`. A struct-literal argument
+///      (`fill(.{ .selector = "#x", .value = "y" })`) is passed through.
+///
+///   2. Result shape. `extract` returns a JSON-stringified result —
+///      decode back to a `Value` so scripts can navigate it. Other tools
+///      return human-readable text, surfaced as a `.string` value. Tools
+///      with no useful return (`goto`, `click`, …) yield `.null`.
+pub const RealHost = struct {
+    session: *lp.Session,
+    registry: *lp.CDPNode.Registry,
+    /// Populated when `lp.tools.call` returns `is_error = true` (eval /
+    /// extract surfaced a JS-level error) or raised. Callers that hit
+    /// `error.HostCallFailed` read this for context.
+    last_error_text: ?[]const u8 = null,
+
+    pub fn asHost(self: *RealHost) Host {
+        return .{ .context = @ptrCast(self), .callFn = call };
+    }
+
+    fn call(ctx: *anyopaque, arena: std.mem.Allocator, name: []const u8, args: []const Value) RuntimeError!Value {
+        const self: *RealHost = @ptrCast(@alignCast(ctx));
+        const tool = std.meta.stringToEnum(BrowserTool, name) orelse return error.UnknownFunction;
+        const tool_args = try coerceArgs(arena, tool, args);
+
+        const result = browser_tools.call(arena, self.session, self.registry, name, tool_args) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                self.last_error_text = @errorName(err);
+                return error.HostCallFailed;
+            },
+        };
+        if (result.is_error) {
+            self.last_error_text = result.text;
+            return error.HostCallFailed;
+        }
+        return try decodeResult(arena, tool, result.text);
+    }
+
+    /// Convert DSL-shaped args to the single `?std.json.Value` arguments
+    /// blob `browser_tools.call` expects.
+    fn coerceArgs(arena: std.mem.Allocator, tool: BrowserTool, args: []const Value) RuntimeError!?Value {
+        if (args.len == 0) return null;
+        if (args.len != 1) return error.BadArgCount;
+
+        // `extract` is special-cased: today's tool expects a JSON string
+        // in `.schema`, but in the DSL the natural form is a struct
+        // literal. Stringify and rewrap so the script reads naturally.
+        if (tool == .extract) {
+            if (args[0] != .object) return error.BadArgType;
+            var aw: std.Io.Writer.Allocating = .init(arena);
+            std.json.Stringify.value(args[0], .{}, &aw.writer) catch return error.BadArgType;
+            var obj: std.json.ObjectMap = .init(arena);
+            try obj.put("schema", .{ .string = aw.written() });
+            return Value{ .object = obj };
+        }
+
+        if (args[0] == .object) return args[0];
+
+        // Positional shorthand: only works when the schema has exactly
+        // one required field (`goto(url)`, `markdown(selector?)`, …).
+        const schema = &Schema.all()[@intFromEnum(tool)];
+        if (schema.required.len != 1) return error.BadArgType;
+        var obj: std.json.ObjectMap = .init(arena);
+        try obj.put(schema.required[0], args[0]);
+        return Value{ .object = obj };
+    }
+
+    /// Tool output is a `[]const u8`. For `extract`, that's a JSON
+    /// blob — parse it back so scripts can field-access the result.
+    /// Tools with no payload (`goto`, `click`, …) return `.null`. The
+    /// rest surface as strings.
+    fn decodeResult(arena: std.mem.Allocator, tool: BrowserTool, text: []const u8) RuntimeError!Value {
+        if (tool == .extract) {
+            return std.json.parseFromSliceLeaky(Value, arena, text, .{}) catch return error.BadArgType;
+        }
+        if (!tool.producesData()) return Value{ .null = {} };
+        return Value{ .string = try arena.dupe(u8, text) };
+    }
+};
+
+/// Built-in host functions handled before delegating to `Host.callFn`.
+/// `fmt` is in-vm so the host doesn't have to redo runtime string
+/// formatting — and because `++` is comptime-only in Zig, scripts need
+/// *some* way to compose strings at runtime.
+fn builtinCall(arena: std.mem.Allocator, name: []const u8, args: []const Value) RuntimeError!?Value {
+    if (std.mem.eql(u8, name, "fmt")) {
+        if (args.len == 0) return error.BadArgCount;
+        if (args[0] != .string) return error.BadArgType;
+        return .{ .string = try formatString(arena, args[0].string, args[1..]) };
+    }
+    return null;
+}
+
+/// `fmt`'s `{}` is a runtime, type-erased placeholder (Zig's comptime
+/// `{s}`/`{d}` machinery doesn't fit a dynamic interpreter). Each `{}`
+/// consumes the next value and stringifies it; literal `{{` / `}}` escape.
+fn formatString(arena: std.mem.Allocator, template: []const u8, vals: []const Value) RuntimeError![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(arena);
+    var i: usize = 0;
+    var val_idx: usize = 0;
+    while (i < template.len) {
+        const c = template[i];
+        if (c == '{') {
+            if (i + 1 < template.len and template[i + 1] == '{') {
+                try out.append(arena, '{');
+                i += 2;
+                continue;
+            }
+            if (i + 1 >= template.len or template[i + 1] != '}') return error.BadArgType;
+            if (val_idx >= vals.len) return error.BadArgCount;
+            try stringifyInto(arena, &out, vals[val_idx]);
+            val_idx += 1;
+            i += 2;
+        } else if (c == '}') {
+            if (i + 1 < template.len and template[i + 1] == '}') {
+                try out.append(arena, '}');
+                i += 2;
+                continue;
+            }
+            return error.BadArgType;
+        } else {
+            try out.append(arena, c);
+            i += 1;
+        }
+    }
+    if (val_idx != vals.len) return error.BadArgCount;
+    return out.toOwnedSlice(arena);
+}
+
+fn stringifyInto(arena: std.mem.Allocator, out: *std.ArrayList(u8), v: Value) RuntimeError!void {
+    switch (v) {
+        .null => try out.appendSlice(arena, "null"),
+        .bool => |b| try out.appendSlice(arena, if (b) "true" else "false"),
+        .integer => |n| try out.print(arena, "{d}", .{n}),
+        .float => |n| try out.print(arena, "{d}", .{n}),
+        .number_string => |s| try out.appendSlice(arena, s),
+        .string => |s| try out.appendSlice(arena, s),
+        .array, .object => {
+            // JSON-stringify nested structures so a script never has to
+            // hand-format them.
+            var aw: std.Io.Writer.Allocating = .init(arena);
+            defer aw.deinit();
+            std.json.Stringify.value(v, .{}, &aw.writer) catch return error.BadArgType;
+            try out.appendSlice(arena, aw.written());
+        },
+    }
+}
+
+/// Interpreter state. Owns an arena that backs every value, env key,
+/// and host-fn allocation produced during a single `run`.
+pub const Vm = struct {
+    arena: std.heap.ArenaAllocator,
+    /// Bindings live as `*Value` so field assignment can mutate through
+    /// the pointer. `const x = …` allocates a fresh slot; `for (s) |x|`
+    /// binds `x` to `&s.array.items[i]` so body mutations persist into
+    /// the source array.
+    env: std.StringHashMapUnmanaged(*Value),
+    host: Host,
+
+    pub fn init(allocator: std.mem.Allocator, host: Host) Vm {
+        return .{
+            .arena = .init(allocator),
+            .env = .empty,
+            .host = host,
+        };
+    }
+
+    pub fn deinit(self: *Vm) void {
+        self.arena.deinit();
+    }
+
+    pub fn run(self: *Vm, script: *const Script) RuntimeError!?Value {
+        return try self.evalBlock(&script.ast, script.body);
+    }
+
+    /// Walk a block's statements until one returns a Value (i.e. a
+    /// `return` was reached) or the block ends.
+    fn evalBlock(self: *Vm, ast: *const Ast, node: Ast.Node.Index) RuntimeError!?Value {
+        var buf: [2]Ast.Node.Index = undefined;
+        const stmts = ast.blockStatements(&buf, node) orelse return error.UnsupportedSyntax;
+        for (stmts) |s| {
+            if (try self.evalStmt(ast, s)) |v| return v;
+        }
+        return null;
+    }
+
+    fn evalStmt(self: *Vm, ast: *const Ast, node: Ast.Node.Index) RuntimeError!?Value {
+        const tag = ast.nodeTag(node);
+        // Block as statement (e.g. naked `{ ... }`).
+        switch (tag) {
+            .block_two, .block_two_semicolon, .block, .block_semicolon => return self.evalBlock(ast, node),
+            .@"return" => {
+                const opt = ast.nodeData(node).opt_node;
+                if (opt.unwrap()) |expr| return try self.evalExpr(ast, expr);
+                return Value{ .null = {} };
+            },
+            .simple_var_decl => {
+                const main_tok = ast.nodeMainToken(node);
+                const name = ast.tokenSlice(main_tok + 1);
+                const vd = ast.fullVarDecl(node) orelse return error.UnsupportedSyntax;
+                const init_node = vd.ast.init_node.unwrap() orelse return error.UnsupportedSyntax;
+                const val = try self.evalExpr(ast, init_node);
+                try self.declare(name, val);
+                return null;
+            },
+            .assign => return self.evalAssign(ast, node),
+            .for_simple => {
+                const f = ast.fullFor(node) orelse return error.UnsupportedSyntax;
+                return self.evalFor(ast, f);
+            },
+            .@"if", .if_simple => {
+                const i = ast.fullIf(node) orelse return error.UnsupportedSyntax;
+                return self.evalIf(ast, i);
+            },
+            .call_one, .call_one_comma, .call, .call_comma => {
+                // Bare expression statement (e.g. `goto("…");`).
+                _ = try self.evalExpr(ast, node);
+                return null;
+            },
+            else => return error.UnsupportedSyntax,
+        }
+    }
+
+    fn evalAssign(self: *Vm, ast: *const Ast, node: Ast.Node.Index) RuntimeError!?Value {
+        const d = ast.nodeData(node).node_and_node;
+        const lhs = d[0];
+        const rhs_val = try self.evalExpr(ast, d[1]);
+
+        switch (ast.nodeTag(lhs)) {
+            .identifier => {
+                const name = ast.tokenSlice(ast.nodeMainToken(lhs));
+                const slot = self.env.get(name) orelse return error.UnknownIdentifier;
+                slot.* = rhs_val;
+                return null;
+            },
+            .field_access => {
+                const fd = ast.nodeData(lhs).node_and_token;
+                const parent = try self.lvaluePtr(ast, fd[0]);
+                if (parent.* != .object) return error.BadFieldAccess;
+                const field = ast.tokenSlice(fd[1]);
+                try parent.object.put(field, rhs_val);
+                return null;
+            },
+            else => return error.InvalidAssignTarget,
+        }
+    }
+
+    fn evalFor(self: *Vm, ast: *const Ast, f: Ast.full.For) RuntimeError!?Value {
+        // Single-input form only (`for (xs) |x|`). Multi-input + range
+        // forms are out of scope until a real script needs them.
+        if (f.ast.inputs.len != 1) return error.UnsupportedSyntax;
+
+        // The loop body mutates through the payload (e.g. `story.x = y`).
+        // To make those writes land in the source array, we point the
+        // payload at `&items[i]` rather than at a copy.
+        const slice_ptr = try self.lvaluePtr(ast, f.ast.inputs[0]);
+        if (slice_ptr.* != .array) return error.NotIterable;
+
+        // `|item|` and `|*item|` are treated the same — both bind by ref.
+        // The `*` token (if present) sits at payload_token and the name
+        // follows it.
+        const pt = f.payload_token;
+        const name_tok = if (ast.tokenTag(pt) == .asterisk) pt + 1 else pt;
+        const item_name = ast.tokenSlice(name_tok);
+
+        const arena = self.arena.allocator();
+        const dup_name = try arena.dupe(u8, item_name);
+
+        // Snapshot any prior binding so we can restore on loop exit (the
+        // user might have a variable called the same thing in the outer
+        // scope).
+        const prior = self.env.get(item_name);
+
+        var i: usize = 0;
+        while (i < slice_ptr.array.items.len) : (i += 1) {
+            try self.env.put(arena, dup_name, &slice_ptr.array.items[i]);
+            if (try self.evalStmt(ast, f.ast.then_expr)) |v| {
+                // early `return` inside the body
+                if (prior) |p| try self.env.put(arena, dup_name, p) else _ = self.env.remove(item_name);
+                return v;
+            }
+        }
+
+        if (prior) |p| try self.env.put(arena, dup_name, p) else _ = self.env.remove(item_name);
+        return null;
+    }
+
+    fn evalIf(self: *Vm, ast: *const Ast, i: Ast.full.If) RuntimeError!?Value {
+        const cond = try self.evalExpr(ast, i.ast.cond_expr);
+        if (cond != .bool) return error.NotBoolean;
+        if (cond.bool) {
+            return self.evalStmt(ast, i.ast.then_expr);
+        } else if (i.ast.else_expr.unwrap()) |else_node| {
+            return self.evalStmt(ast, else_node);
+        }
+        return null;
+    }
+
+    fn evalExpr(self: *Vm, ast: *const Ast, node: Ast.Node.Index) RuntimeError!Value {
+        switch (ast.nodeTag(node)) {
+            .identifier => {
+                const text = ast.tokenSlice(ast.nodeMainToken(node));
+                // `true`/`false`/`null` tokenize as identifiers — the
+                // parser doesn't reserve them.
+                if (std.mem.eql(u8, text, "true")) return .{ .bool = true };
+                if (std.mem.eql(u8, text, "false")) return .{ .bool = false };
+                if (std.mem.eql(u8, text, "null")) return .{ .null = {} };
+                const slot = self.env.get(text) orelse return error.UnknownIdentifier;
+                return slot.*;
+            },
+            .number_literal => {
+                const text = ast.tokenSlice(ast.nodeMainToken(node));
+                const n = std.fmt.parseInt(i64, text, 0) catch return error.InvalidNumberLiteral;
+                return .{ .integer = n };
+            },
+            .string_literal => {
+                const raw = ast.tokenSlice(ast.nodeMainToken(node));
+                const arena = self.arena.allocator();
+                const decoded = std.zig.string_literal.parseAlloc(arena, raw) catch return error.InvalidStringLiteral;
+                return .{ .string = decoded };
+            },
+            .struct_init_dot_two, .struct_init_dot_two_comma, .struct_init_dot, .struct_init_dot_comma => {
+                var buf: [2]Ast.Node.Index = undefined;
+                const si = ast.fullStructInit(&buf, node) orelse return error.UnsupportedSyntax;
+                return try self.evalStructInit(ast, si);
+            },
+            .array_init_dot_two, .array_init_dot_two_comma, .array_init_dot, .array_init_dot_comma => {
+                var buf: [2]Ast.Node.Index = undefined;
+                const ai = ast.fullArrayInit(&buf, node) orelse return error.UnsupportedSyntax;
+                return try self.evalArrayInit(ast, ai);
+            },
+            .field_access => {
+                const data = ast.nodeData(node).node_and_token;
+                const lhs = try self.evalExpr(ast, data[0]);
+                if (lhs != .object) return error.BadFieldAccess;
+                const field_name = ast.tokenSlice(data[1]);
+                return lhs.object.get(field_name) orelse error.BadFieldAccess;
+            },
+            .equal_equal => return self.evalCompare(ast, node, .eq),
+            .bang_equal => return self.evalCompare(ast, node, .ne),
+            .call_one, .call_one_comma, .call, .call_comma => {
+                var buf: [1]Ast.Node.Index = undefined;
+                const c = ast.fullCall(&buf, node) orelse return error.UnsupportedSyntax;
+                if (ast.nodeTag(c.ast.fn_expr) != .identifier) return error.UnsupportedSyntax;
+                const name = ast.tokenSlice(ast.nodeMainToken(c.ast.fn_expr));
+                return try self.callHostFn(ast, name, c.ast.params);
+            },
+            else => return error.UnsupportedSyntax,
+        }
+    }
+
+    /// Resolve a node as a `*Value`. Identifiers point into the env;
+    /// `field_access` walks `.object.getPtr` through the chain. Any other
+    /// expression evaluates to a value and gets stuffed into a fresh
+    /// arena slot, so callers (e.g. `for`) can always treat the result
+    /// uniformly even when the source is a literal or call return.
+    fn lvaluePtr(self: *Vm, ast: *const Ast, node: Ast.Node.Index) RuntimeError!*Value {
+        switch (ast.nodeTag(node)) {
+            .identifier => {
+                const text = ast.tokenSlice(ast.nodeMainToken(node));
+                if (std.mem.eql(u8, text, "true") or std.mem.eql(u8, text, "false") or std.mem.eql(u8, text, "null")) {
+                    return self.tempSlot(try self.evalExpr(ast, node));
+                }
+                return self.env.get(text) orelse error.UnknownIdentifier;
+            },
+            .field_access => {
+                const data = ast.nodeData(node).node_and_token;
+                const parent = try self.lvaluePtr(ast, data[0]);
+                if (parent.* != .object) return error.BadFieldAccess;
+                const field = ast.tokenSlice(data[1]);
+                return parent.object.getPtr(field) orelse error.BadFieldAccess;
+            },
+            else => return self.tempSlot(try self.evalExpr(ast, node)),
+        }
+    }
+
+    fn tempSlot(self: *Vm, v: Value) RuntimeError!*Value {
+        const slot = try self.arena.allocator().create(Value);
+        slot.* = v;
+        return slot;
+    }
+
+    fn declare(self: *Vm, name: []const u8, val: Value) RuntimeError!void {
+        const arena = self.arena.allocator();
+        const slot = try arena.create(Value);
+        slot.* = val;
+        try self.env.put(arena, try arena.dupe(u8, name), slot);
+    }
+
+    const CmpOp = enum { eq, ne };
+
+    fn evalCompare(self: *Vm, ast: *const Ast, node: Ast.Node.Index, op: CmpOp) RuntimeError!Value {
+        const d = ast.nodeData(node).node_and_node;
+        const lhs = try self.evalExpr(ast, d[0]);
+        const rhs = try self.evalExpr(ast, d[1]);
+        const equal = try valueEqual(lhs, rhs);
+        return .{ .bool = if (op == .eq) equal else !equal };
+    }
+
+    fn evalStructInit(self: *Vm, ast: *const Ast, si: Ast.full.StructInit) RuntimeError!Value {
+        const arena = self.arena.allocator();
+        var obj: std.json.ObjectMap = .init(arena);
+        try obj.ensureTotalCapacity(si.ast.fields.len);
+        for (si.ast.fields) |field_node| {
+            // `.name = value` lays down three tokens before the value:
+            // `.`, NAME, `=`. The value's first token has index N; the
+            // name is at N-2.
+            const value_first_tok = ast.firstToken(field_node);
+            const name = ast.tokenSlice(value_first_tok - 2);
+            const val = try self.evalExpr(ast, field_node);
+            try obj.put(name, val);
+        }
+        return .{ .object = obj };
+    }
+
+    fn evalArrayInit(self: *Vm, ast: *const Ast, ai: Ast.full.ArrayInit) RuntimeError!Value {
+        const arena = self.arena.allocator();
+        var arr: std.json.Array = .init(arena);
+        try arr.ensureTotalCapacity(ai.ast.elements.len);
+        for (ai.ast.elements) |elem| {
+            const val = try self.evalExpr(ast, elem);
+            arr.appendAssumeCapacity(val);
+        }
+        return .{ .array = arr };
+    }
+
+    fn callHostFn(self: *Vm, ast: *const Ast, name: []const u8, params: []const Ast.Node.Index) RuntimeError!Value {
+        const arena = self.arena.allocator();
+        const args = try arena.alloc(Value, params.len);
+        for (params, 0..) |p, i| {
+            args[i] = try self.evalExpr(ast, p);
+        }
+        if (try builtinCall(arena, name, args)) |v| return v;
+        return self.host.callFn(self.host.context, arena, name, args);
+    }
+};
+
+/// Primitive deep equality. Defined only for cases scripts plausibly
+/// hit — strings, numbers, bools, nulls. Object/array comparison is left
+/// as `UncomparableTypes` until a real use case appears.
+fn valueEqual(a: Value, b: Value) RuntimeError!bool {
+    if (@as(std.meta.Tag(Value), a) != @as(std.meta.Tag(Value), b)) {
+        // Cross-type compare — except null==null which is handled by the
+        // tag check above. Treat as not-equal rather than erroring; this
+        // matches JS `==` enough for boolean conditions.
+        return false;
+    }
+    return switch (a) {
+        .null => true,
+        .bool => a.bool == b.bool,
+        .integer => a.integer == b.integer,
+        .float => a.float == b.float,
+        .number_string => std.mem.eql(u8, a.number_string, b.number_string),
+        .string => std.mem.eql(u8, a.string, b.string),
+        .array, .object => error.UncomparableTypes,
+    };
+}
+
+// --- Tests ---
+
+const TestHost = struct {
+    /// All goto URLs observed, in order. Tests assert against the sequence.
+    gotos: std.ArrayList([]const u8) = .empty,
+    /// Each `extract` call returns this in order, advancing `extract_idx`.
+    extract_returns: []const Value = &.{},
+    extract_idx: usize = 0,
+    /// Last extract schema received (for shape assertions).
+    last_extract_schema: ?Value = null,
+
+    fn deinit(self: *TestHost, allocator: std.mem.Allocator) void {
+        for (self.gotos.items) |g| allocator.free(g);
+        self.gotos.deinit(allocator);
+    }
+
+    fn call(ctx: *anyopaque, arena: std.mem.Allocator, name: []const u8, args: []const Value) RuntimeError!Value {
+        const self: *TestHost = @ptrCast(@alignCast(ctx));
+        if (std.mem.eql(u8, name, "getUrl")) {
+            if (args.len != 0) return error.BadArgCount;
+            return .{ .string = try arena.dupe(u8, "https://example.com") };
+        }
+        if (std.mem.eql(u8, name, "goto")) {
+            if (args.len != 1) return error.BadArgCount;
+            if (args[0] != .string) return error.BadArgType;
+            try self.gotos.append(std.testing.allocator, try std.testing.allocator.dupe(u8, args[0].string));
+            return .{ .null = {} };
+        }
+        if (std.mem.eql(u8, name, "extract")) {
+            if (args.len != 1) return error.BadArgCount;
+            if (args[0] != .object) return error.BadArgType;
+            self.last_extract_schema = args[0];
+            if (self.extract_idx < self.extract_returns.len) {
+                const v = self.extract_returns[self.extract_idx];
+                self.extract_idx += 1;
+                return v;
+            }
+            return .{ .object = std.json.ObjectMap.init(arena) };
+        }
+        return error.UnknownFunction;
+    }
+
+    fn asHost(self: *TestHost) Host {
+        return .{ .context = @ptrCast(self), .callFn = call };
+    }
+};
+
+test "Vm: return literal" {
+    var script = try Script.parse(std.testing.allocator, "return \"hello\";");
+    defer script.deinit();
+    var host = TestHost{};
+    defer host.deinit(std.testing.allocator);
+    var vm = Vm.init(std.testing.allocator, host.asHost());
+    defer vm.deinit();
+
+    const r = (try vm.run(&script)).?;
+    try std.testing.expectEqualStrings("hello", r.string);
+}
+
+test "Vm: const + identifier lookup" {
+    var script = try Script.parse(std.testing.allocator, "const x = 42; return x;");
+    defer script.deinit();
+    var host = TestHost{};
+    defer host.deinit(std.testing.allocator);
+    var vm = Vm.init(std.testing.allocator, host.asHost());
+    defer vm.deinit();
+
+    const r = (try vm.run(&script)).?;
+    try std.testing.expectEqual(@as(i64, 42), r.integer);
+}
+
+test "Vm: var + identifier assignment" {
+    var script = try Script.parse(std.testing.allocator,
+        \\var x = 1;
+        \\x = 2;
+        \\return x;
+    );
+    defer script.deinit();
+    var host = TestHost{};
+    defer host.deinit(std.testing.allocator);
+    var vm = Vm.init(std.testing.allocator, host.asHost());
+    defer vm.deinit();
+
+    const r = (try vm.run(&script)).?;
+    try std.testing.expectEqual(@as(i64, 2), r.integer);
+}
+
+test "Vm: assign to undeclared errors" {
+    var script = try Script.parse(std.testing.allocator, "x = 1;");
+    defer script.deinit();
+    var host = TestHost{};
+    defer host.deinit(std.testing.allocator);
+    var vm = Vm.init(std.testing.allocator, host.asHost());
+    defer vm.deinit();
+
+    try std.testing.expectError(error.UnknownIdentifier, vm.run(&script));
+}
+
+test "Vm: field assignment mutates underlying object" {
+    var script = try Script.parse(std.testing.allocator,
+        \\const obj = .{ .a = 1 };
+        \\obj.a = 5;
+        \\return obj.a;
+    );
+    defer script.deinit();
+    var host = TestHost{};
+    defer host.deinit(std.testing.allocator);
+    var vm = Vm.init(std.testing.allocator, host.asHost());
+    defer vm.deinit();
+
+    const r = (try vm.run(&script)).?;
+    try std.testing.expectEqual(@as(i64, 5), r.integer);
+}
+
+test "Vm: nested field assignment" {
+    var script = try Script.parse(std.testing.allocator,
+        \\const obj = .{ .outer = .{ .inner = 1 } };
+        \\obj.outer.inner = 99;
+        \\return obj.outer.inner;
+    );
+    defer script.deinit();
+    var host = TestHost{};
+    defer host.deinit(std.testing.allocator);
+    var vm = Vm.init(std.testing.allocator, host.asHost());
+    defer vm.deinit();
+
+    const r = (try vm.run(&script)).?;
+    try std.testing.expectEqual(@as(i64, 99), r.integer);
+}
+
+test "Vm: for-body field assignment persists in source array" {
+    var script = try Script.parse(std.testing.allocator,
+        \\const xs = .{ .{ .v = 1 }, .{ .v = 2 } };
+        \\for (xs) |x| { x.v = 100; }
+        \\return xs;
+    );
+    defer script.deinit();
+    var host = TestHost{};
+    defer host.deinit(std.testing.allocator);
+    var vm = Vm.init(std.testing.allocator, host.asHost());
+    defer vm.deinit();
+
+    const r = (try vm.run(&script)).?;
+    try std.testing.expectEqual(@as(i64, 100), r.array.items[0].object.get("v").?.integer);
+    try std.testing.expectEqual(@as(i64, 100), r.array.items[1].object.get("v").?.integer);
+}
+
+test "Vm: pointer payload `|*x|` works same as `|x|`" {
+    var script = try Script.parse(std.testing.allocator,
+        \\const xs = .{ .{ .v = 1 } };
+        \\for (xs) |*x| { x.v = 7; }
+        \\return xs;
+    );
+    defer script.deinit();
+    var host = TestHost{};
+    defer host.deinit(std.testing.allocator);
+    var vm = Vm.init(std.testing.allocator, host.asHost());
+    defer vm.deinit();
+
+    const r = (try vm.run(&script)).?;
+    try std.testing.expectEqual(@as(i64, 7), r.array.items[0].object.get("v").?.integer);
+}
+
+test "Vm: if/else picks the right branch" {
+    var script = try Script.parse(std.testing.allocator,
+        \\var x = 0;
+        \\if (1 == 1) { x = 7; } else { x = 9; }
+        \\return x;
+    );
+    defer script.deinit();
+    var host = TestHost{};
+    defer host.deinit(std.testing.allocator);
+    var vm = Vm.init(std.testing.allocator, host.asHost());
+    defer vm.deinit();
+
+    const r = (try vm.run(&script)).?;
+    try std.testing.expectEqual(@as(i64, 7), r.integer);
+}
+
+test "Vm: if without else falls through when cond is false" {
+    var script = try Script.parse(std.testing.allocator,
+        \\var x = 0;
+        \\if (1 == 2) { x = 5; }
+        \\return x;
+    );
+    defer script.deinit();
+    var host = TestHost{};
+    defer host.deinit(std.testing.allocator);
+    var vm = Vm.init(std.testing.allocator, host.asHost());
+    defer vm.deinit();
+
+    const r = (try vm.run(&script)).?;
+    try std.testing.expectEqual(@as(i64, 0), r.integer);
+}
+
+test "Vm: != comparison" {
+    var script = try Script.parse(std.testing.allocator,
+        \\var x = 0;
+        \\if ("a" != "b") { x = 1; }
+        \\return x;
+    );
+    defer script.deinit();
+    var host = TestHost{};
+    defer host.deinit(std.testing.allocator);
+    var vm = Vm.init(std.testing.allocator, host.asHost());
+    defer vm.deinit();
+
+    const r = (try vm.run(&script)).?;
+    try std.testing.expectEqual(@as(i64, 1), r.integer);
+}
+
+test "Vm: fmt with {} placeholders builds a string" {
+    var script = try Script.parse(std.testing.allocator,
+        \\const id = 42;
+        \\return fmt("/item?id={}&v={}", id, "x");
+    );
+    defer script.deinit();
+    var host = TestHost{};
+    defer host.deinit(std.testing.allocator);
+    var vm = Vm.init(std.testing.allocator, host.asHost());
+    defer vm.deinit();
+
+    const r = (try vm.run(&script)).?;
+    try std.testing.expectEqualStrings("/item?id=42&v=x", r.string);
+}
+
+test "Vm: HN-shaped script end-to-end" {
+    // Mock extract returns: first call returns the items list, the next two
+    // are per-story top comments. The script merges everything back into
+    // `stories.items`.
+    const allocator = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    // Build the canned extract returns.
+    var first_obj: std.json.ObjectMap = .init(aa);
+    var first_items: std.json.Array = .init(aa);
+    var item0: std.json.ObjectMap = .init(aa);
+    try item0.put("title", .{ .string = "Story A" });
+    try item0.put("id", .{ .string = "1" });
+    var item1: std.json.ObjectMap = .init(aa);
+    try item1.put("title", .{ .string = "Story B" });
+    try item1.put("id", .{ .string = "2" });
+    try first_items.append(.{ .object = item0 });
+    try first_items.append(.{ .object = item1 });
+    try first_obj.put("items", .{ .array = first_items });
+
+    var c0: std.json.ObjectMap = .init(aa);
+    try c0.put("top", .{ .string = "comment for A" });
+    var c1: std.json.ObjectMap = .init(aa);
+    try c1.put("top", .{ .string = "comment for B" });
+
+    const returns = [_]Value{
+        .{ .object = first_obj },
+        .{ .object = c0 },
+        .{ .object = c1 },
+    };
+
+    var script = try Script.parse(allocator,
+        \\goto("https://news.ycombinator.com");
+        \\const stories = extract(.{ .items = .{ .{ .selector = ".athing", .fields = .{ .title = ".t", .id = "@id" } } } });
+        \\for (stories.items) |story| {
+        \\    goto(fmt("https://news.ycombinator.com/item?id={}", story.id));
+        \\    const comment = extract(.{ .top = ".commtext" });
+        \\    story.top_comment = comment.top;
+        \\}
+        \\return stories.items;
+    );
+    defer script.deinit();
+
+    var host = TestHost{ .extract_returns = &returns };
+    defer host.deinit(allocator);
+    var vm = Vm.init(allocator, host.asHost());
+    defer vm.deinit();
+
+    const r = (try vm.run(&script)).?;
+    try std.testing.expectEqual(@as(usize, 2), r.array.items.len);
+    try std.testing.expectEqualStrings("Story A", r.array.items[0].object.get("title").?.string);
+    try std.testing.expectEqualStrings("comment for A", r.array.items[0].object.get("top_comment").?.string);
+    try std.testing.expectEqualStrings("Story B", r.array.items[1].object.get("title").?.string);
+    try std.testing.expectEqualStrings("comment for B", r.array.items[1].object.get("top_comment").?.string);
+
+    // Verify the gotos sequence: front page, then two item pages.
+    try std.testing.expectEqual(@as(usize, 3), host.gotos.items.len);
+    try std.testing.expectEqualStrings("https://news.ycombinator.com", host.gotos.items[0]);
+    try std.testing.expectEqualStrings("https://news.ycombinator.com/item?id=1", host.gotos.items[1]);
+    try std.testing.expectEqualStrings("https://news.ycombinator.com/item?id=2", host.gotos.items[2]);
+}
+
+test "Vm: for over non-array errors" {
+    var script = try Script.parse(std.testing.allocator,
+        \\const x = 1;
+        \\for (x) |item| { _ = item; }
+    );
+    defer script.deinit();
+    var host = TestHost{};
+    defer host.deinit(std.testing.allocator);
+    var vm = Vm.init(std.testing.allocator, host.asHost());
+    defer vm.deinit();
+
+    try std.testing.expectError(error.NotIterable, vm.run(&script));
+}
+
+test "Vm: if on non-bool errors" {
+    var script = try Script.parse(std.testing.allocator,
+        \\if (1) { }
+    );
+    defer script.deinit();
+    var host = TestHost{};
+    defer host.deinit(std.testing.allocator);
+    var vm = Vm.init(std.testing.allocator, host.asHost());
+    defer vm.deinit();
+
+    try std.testing.expectError(error.NotBoolean, vm.run(&script));
+}
+
+test "Vm: unknown identifier" {
+    var script = try Script.parse(std.testing.allocator, "return doesNotExist;");
+    defer script.deinit();
+    var host = TestHost{};
+    defer host.deinit(std.testing.allocator);
+    var vm = Vm.init(std.testing.allocator, host.asHost());
+    defer vm.deinit();
+
+    try std.testing.expectError(error.UnknownIdentifier, vm.run(&script));
+}
+
+test "Vm: bad field access" {
+    var script = try Script.parse(std.testing.allocator,
+        \\const x = 1;
+        \\return x.foo;
+    );
+    defer script.deinit();
+    var host = TestHost{};
+    defer host.deinit(std.testing.allocator);
+    var vm = Vm.init(std.testing.allocator, host.asHost());
+    defer vm.deinit();
+
+    try std.testing.expectError(error.BadFieldAccess, vm.run(&script));
+}
+
+test "Vm: getUrl host fn" {
+    var script = try Script.parse(std.testing.allocator, "const u = getUrl(); return u;");
+    defer script.deinit();
+    var host = TestHost{};
+    defer host.deinit(std.testing.allocator);
+    var vm = Vm.init(std.testing.allocator, host.asHost());
+    defer vm.deinit();
+
+    const r = (try vm.run(&script)).?;
+    try std.testing.expectEqualStrings("https://example.com", r.string);
+}
+
+// --- RealHost integration tests (against the live test HTTP server) ---
+
+const testing = @import("../testing.zig");
+
+const RealHostHarness = struct {
+    allocator: std.mem.Allocator,
+    notification: *lp.Notification,
+    browser: *lp.Browser,
+    session: *lp.Session,
+    registry: lp.CDPNode.Registry,
+
+    fn load(allocator: std.mem.Allocator, url: [:0]const u8) !RealHostHarness {
+        const notification = try lp.Notification.init(allocator);
+        errdefer notification.deinit();
+
+        const browser = try allocator.create(lp.Browser);
+        errdefer allocator.destroy(browser);
+        try browser.init(testing.test_app, .{}, null);
+        errdefer browser.deinit();
+
+        const session = try browser.newSession(notification);
+
+        const frame = try session.createPage();
+        try frame.navigate(url, .{});
+        var runner = try session.runner(.{});
+        try runner.wait(.{ .ms = 2000 });
+
+        return .{
+            .allocator = allocator,
+            .notification = notification,
+            .browser = browser,
+            .session = session,
+            .registry = lp.CDPNode.Registry.init(allocator),
+        };
+    }
+
+    fn deinit(self: *RealHostHarness) void {
+        self.registry.deinit();
+        self.browser.deinit();
+        self.allocator.destroy(self.browser);
+        self.notification.deinit();
+    }
+};
+
+test "RealHost: goto + getUrl round-trip" {
+    defer testing.reset();
+
+    var harness = try RealHostHarness.load(testing.allocator, "http://localhost:9582/src/browser/tests/mcp_actions.html");
+    defer harness.deinit();
+
+    var host = RealHost{ .session = harness.session, .registry = &harness.registry };
+
+    var script = try Script.parse(testing.allocator, "return getUrl();");
+    defer script.deinit();
+
+    var vm = Vm.init(testing.allocator, host.asHost());
+    defer vm.deinit();
+
+    const r = (try vm.run(&script)).?;
+    try testing.expectString("http://localhost:9582/src/browser/tests/mcp_actions.html", r.string);
+}
+
+test "RealHost: extract returns parsed object" {
+    defer testing.reset();
+
+    var harness = try RealHostHarness.load(testing.allocator, "http://localhost:9582/src/browser/tests/mcp_actions.html");
+    defer harness.deinit();
+
+    var host = RealHost{ .session = harness.session, .registry = &harness.registry };
+
+    // The test page has `<button id="btn">Click Me</button>`; pull its text.
+    var script = try Script.parse(testing.allocator,
+        \\const data = extract(.{ .label = "#btn" });
+        \\return data;
+    );
+    defer script.deinit();
+
+    var vm = Vm.init(testing.allocator, host.asHost());
+    defer vm.deinit();
+
+    const r = (try vm.run(&script)).?;
+    try testing.expectString("Click Me", r.object.get("label").?.string);
+}
+
+test "Vm: empty body returns null" {
+    var script = try Script.parse(std.testing.allocator, "");
+    defer script.deinit();
+    var host = TestHost{};
+    defer host.deinit(std.testing.allocator);
+    var vm = Vm.init(std.testing.allocator, host.asHost());
+    defer vm.deinit();
+
+    try std.testing.expect((try vm.run(&script)) == null);
+}
