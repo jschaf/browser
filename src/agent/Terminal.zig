@@ -40,7 +40,7 @@ const style_err = "ps-err";
 /// host functions until the ReplHost intercepts them). Kept here so the
 /// completer/hinter/highlighter can recognise them as known callables
 /// alongside the browser-tool enum.
-const repl_builtins = [_][]const u8{ "fmt", "quit", "help", "verbosity" };
+const repl_builtins = [_][]const u8{ "quit", "help", "verbosity" };
 
 pub const ansi = struct {
     pub const reset = "\x1b[0m";

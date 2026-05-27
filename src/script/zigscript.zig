@@ -25,11 +25,12 @@
 //! interpreter. The Zig parser only does syntax; we never type-check.
 //!
 //! Surface includes: `const`/`var` declarations and field assignment;
-//! struct/array literals; `for (slice) |item|` with reference payload
-//! semantics (loop var aliases the array element so body mutations
-//! persist); `if`/`else`; `return`; member access; calls to host
-//! functions; the built-in `fmt(template, ...vals)` (since Zig's `++` is
-//! comptime-only). Everything else parses but the evaluator errors loudly.
+//! struct/array literals; array indexing and slicing (with end-clamped
+//! to length); `for (slice) |item|` with reference payload semantics
+//! (loop var aliases the array element so body mutations persist);
+//! `if`/`else`; `return`; member access; calls to host functions; and
+//! `++` for runtime string/array concat (stringifies non-array
+//! operands). Everything else parses but the evaluator errors loudly.
 
 const std = @import("std");
 const lp = @import("lightpanda");
@@ -103,6 +104,15 @@ pub const Script = struct {
     pub fn userOffset(_: *const Script, wrapped_offset: usize) usize {
         if (wrapped_offset < wrap_prefix.len) return 0;
         return wrapped_offset - wrap_prefix.len;
+    }
+
+    /// 1-indexed (line, column) of a node's first token within the
+    /// user's original source. `wrap_prefix` ends with a newline, so
+    /// subtract one line to skip it.
+    pub fn nodeLocation(self: *const Script, node: Ast.Node.Index) struct { line: usize, column: usize } {
+        const loc = self.ast.tokenLocation(0, self.ast.firstToken(node));
+        const line = if (loc.line >= 1) loc.line else 0;
+        return .{ .line = line, .column = loc.column + 1 };
     }
 };
 
@@ -276,56 +286,6 @@ pub fn decodeResult(arena: std.mem.Allocator, tool: BrowserTool, text: []const u
     return Value{ .string = try arena.dupe(u8, text) };
 }
 
-/// Built-in host functions handled before delegating to `Host.callFn`.
-/// `fmt` is in-vm so the host doesn't have to redo runtime string
-/// formatting — and because `++` is comptime-only in Zig, scripts need
-/// *some* way to compose strings at runtime.
-fn builtinCall(arena: std.mem.Allocator, name: []const u8, args: []const Value) RuntimeError!?Value {
-    if (std.mem.eql(u8, name, "fmt")) {
-        if (args.len == 0) return error.BadArgCount;
-        if (args[0] != .string) return error.BadArgType;
-        return .{ .string = try formatString(arena, args[0].string, args[1..]) };
-    }
-    return null;
-}
-
-/// `fmt`'s `{}` is a runtime, type-erased placeholder (Zig's comptime
-/// `{s}`/`{d}` machinery doesn't fit a dynamic interpreter). Each `{}`
-/// consumes the next value and stringifies it; literal `{{` / `}}` escape.
-fn formatString(arena: std.mem.Allocator, template: []const u8, vals: []const Value) RuntimeError![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(arena);
-    var i: usize = 0;
-    var val_idx: usize = 0;
-    while (i < template.len) {
-        const c = template[i];
-        if (c == '{') {
-            if (i + 1 < template.len and template[i + 1] == '{') {
-                try out.append(arena, '{');
-                i += 2;
-                continue;
-            }
-            if (i + 1 >= template.len or template[i + 1] != '}') return error.BadArgType;
-            if (val_idx >= vals.len) return error.BadArgCount;
-            try stringifyInto(arena, &out, vals[val_idx]);
-            val_idx += 1;
-            i += 2;
-        } else if (c == '}') {
-            if (i + 1 < template.len and template[i + 1] == '}') {
-                try out.append(arena, '}');
-                i += 2;
-                continue;
-            }
-            return error.BadArgType;
-        } else {
-            try out.append(arena, c);
-            i += 1;
-        }
-    }
-    if (val_idx != vals.len) return error.BadArgCount;
-    return out.toOwnedSlice(arena);
-}
-
 fn stringifyInto(arena: std.mem.Allocator, out: *std.ArrayList(u8), v: Value) RuntimeError!void {
     switch (v) {
         .null => try out.appendSlice(arena, "null"),
@@ -355,6 +315,12 @@ pub const Vm = struct {
     /// the source array.
     env: std.StringHashMapUnmanaged(*Value),
     host: Host,
+    /// First-error trail. `fail()` populates these; the runner reads them
+    /// after a runtime error to print `path:line:col: <msg>`. Only the
+    /// earliest error wins so deeper frames don't overwrite the source
+    /// site the user actually cares about.
+    error_node: ?Ast.Node.Index = null,
+    error_msg: ?[]const u8 = null,
 
     pub fn init(allocator: std.mem.Allocator, host: Host) Vm {
         return .{
@@ -362,6 +328,23 @@ pub const Vm = struct {
             .env = .empty,
             .host = host,
         };
+    }
+
+    /// Record the first runtime error site and return `err` so callers
+    /// can `return self.fail(...)` in one line. Format failures fall
+    /// through silently — the error tag still propagates.
+    fn fail(
+        self: *Vm,
+        node: Ast.Node.Index,
+        comptime fmt: []const u8,
+        args: anytype,
+        err: RuntimeError,
+    ) RuntimeError {
+        if (self.error_node == null) {
+            self.error_node = node;
+            self.error_msg = std.fmt.allocPrint(self.arena.allocator(), fmt, args) catch null;
+        }
+        return err;
     }
 
     pub fn deinit(self: *Vm) void {
@@ -538,8 +521,63 @@ pub const Vm = struct {
                 const field_name = ast.tokenSlice(data[1]);
                 return lhs.object.get(field_name) orelse error.BadFieldAccess;
             },
+            .array_access => {
+                const data = ast.nodeData(node).node_and_node;
+                const arr = try self.evalExpr(ast, data[0]);
+                if (arr != .array) return self.fail(data[0], "cannot index into non-array value", .{}, error.NotIterable);
+                const idx = try self.evalExpr(ast, data[1]);
+                if (idx != .integer) return self.fail(data[1], "array index must be an integer", .{}, error.BadArgType);
+                if (idx.integer < 0) return self.fail(data[1], "negative array index {d}", .{idx.integer}, error.BadArgType);
+                const i: usize = @intCast(idx.integer);
+                if (i >= arr.array.items.len) return self.fail(data[1], "index {d} out of bounds (array has {d} item(s))", .{ i, arr.array.items.len }, error.BadArgType);
+                return arr.array.items[i];
+            },
+            .slice, .slice_open => {
+                const s = ast.fullSlice(node) orelse return error.UnsupportedSyntax;
+                const arr = try self.evalExpr(ast, s.ast.sliced);
+                if (arr != .array) return self.fail(s.ast.sliced, "cannot slice non-array value", .{}, error.NotIterable);
+                const len = arr.array.items.len;
+                const start_val = try self.evalExpr(ast, s.ast.start);
+                if (start_val != .integer or start_val.integer < 0) return self.fail(s.ast.start, "slice start must be a non-negative integer", .{}, error.BadArgType);
+                // Clamp bounds so `arr[0..5]` on a shorter array just yields
+                // what's there. start > end (a real inversion) still errors.
+                const start = @min(@as(usize, @intCast(start_val.integer)), len);
+                const end: usize = if (s.ast.end.unwrap()) |end_node| blk: {
+                    const end_val = try self.evalExpr(ast, end_node);
+                    if (end_val != .integer or end_val.integer < 0) return self.fail(end_node, "slice end must be a non-negative integer", .{}, error.BadArgType);
+                    break :blk @min(@as(usize, @intCast(end_val.integer)), len);
+                } else len;
+                if (start > end) return self.fail(node, "slice start {d} > end {d}", .{ start, end }, error.BadArgType);
+                const arena = self.arena.allocator();
+                var out: std.json.Array = .init(arena);
+                try out.appendSlice(arr.array.items[start..end]);
+                return .{ .array = out };
+            },
             .equal_equal => return self.evalCompare(ast, node, .eq),
             .bang_equal => return self.evalCompare(ast, node, .ne),
+            .array_cat => {
+                const data = ast.nodeData(node).node_and_node;
+                const lhs = try self.evalExpr(ast, data[0]);
+                const rhs = try self.evalExpr(ast, data[1]);
+                const arena = self.arena.allocator();
+                // Array-array concat keeps the array shape; everything else
+                // stringifies and concatenates as text. That subsumes `fmt`
+                // for the common "prefix + value" templates.
+                if (lhs == .array and rhs == .array) {
+                    var out: std.json.Array = .init(arena);
+                    try out.appendSlice(lhs.array.items);
+                    try out.appendSlice(rhs.array.items);
+                    return .{ .array = out };
+                }
+                if (lhs == .array or rhs == .array) {
+                    return self.fail(node, "`++` cannot mix an array with a non-array operand", .{}, error.BadArgType);
+                }
+                var out: std.ArrayList(u8) = .empty;
+                errdefer out.deinit(arena);
+                try stringifyInto(arena, &out, lhs);
+                try stringifyInto(arena, &out, rhs);
+                return .{ .string = try out.toOwnedSlice(arena) };
+            },
             .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
                 var buf: [2]Ast.Node.Index = undefined;
                 const params = ast.builtinCallParams(&buf, node) orelse return error.UnsupportedSyntax;
@@ -636,7 +674,6 @@ pub const Vm = struct {
         for (params, 0..) |p, i| {
             args[i] = try self.evalExpr(ast, p);
         }
-        if (try builtinCall(arena, name, args)) |v| return v;
         return self.host.callFn(self.host.context, arena, name, args);
     }
 };
@@ -847,6 +884,85 @@ test "Vm: pointer payload `|*x|` works same as `|x|`" {
     try std.testing.expectEqual(@as(i64, 7), r.array.items[0].object.get("v").?.integer);
 }
 
+test "Vm: ++ concatenates strings and arrays" {
+    var script = try Script.parse(std.testing.allocator,
+        \\const s = "foo" ++ "bar";
+        \\const xs = .{ 1, 2 } ++ .{ 3, 4 };
+        \\return .{ .s = s, .xs = xs };
+    );
+    defer script.deinit();
+    var host = TestHost{};
+    defer host.deinit(std.testing.allocator);
+    var vm = Vm.init(std.testing.allocator, host.asHost());
+    defer vm.deinit();
+
+    const r = (try vm.run(&script)).?;
+    try std.testing.expectEqualStrings("foobar", r.object.get("s").?.string);
+    const xs = r.object.get("xs").?.array;
+    try std.testing.expectEqual(@as(usize, 4), xs.items.len);
+    try std.testing.expectEqual(@as(i64, 1), xs.items[0].integer);
+    try std.testing.expectEqual(@as(i64, 4), xs.items[3].integer);
+}
+
+test "Vm: slice end past array length clamps to length" {
+    var script = try Script.parse(std.testing.allocator,
+        \\const xs = .{ 1, 2, 3 };
+        \\const top5 = xs[0..5];
+        \\return top5;
+    );
+    defer script.deinit();
+    var host = TestHost{};
+    defer host.deinit(std.testing.allocator);
+    var vm = Vm.init(std.testing.allocator, host.asHost());
+    defer vm.deinit();
+
+    const r = (try vm.run(&script)).?;
+    try std.testing.expectEqual(@as(usize, 3), r.array.items.len);
+}
+
+test "Vm: array indexing and slicing" {
+    var script = try Script.parse(std.testing.allocator,
+        \\const xs = .{ 10, 20, 30, 40, 50 };
+        \\const mid = xs[2];
+        \\const tail = xs[2..];
+        \\const middle = xs[1..4];
+        \\return .{ .mid = mid, .tail_len = tail[2], .middle_first = middle[0] };
+    );
+    defer script.deinit();
+    var host = TestHost{};
+    defer host.deinit(std.testing.allocator);
+    var vm = Vm.init(std.testing.allocator, host.asHost());
+    defer vm.deinit();
+
+    const r = (try vm.run(&script)).?;
+    try std.testing.expectEqual(@as(i64, 30), r.object.get("mid").?.integer);
+    try std.testing.expectEqual(@as(i64, 50), r.object.get("tail_len").?.integer);
+    try std.testing.expectEqual(@as(i64, 20), r.object.get("middle_first").?.integer);
+}
+
+test "Vm: slice + for loop mutation propagates back" {
+    var script = try Script.parse(std.testing.allocator,
+        \\const items = .{
+        \\    .{ .id = 1, .double = 0 },
+        \\    .{ .id = 2, .double = 0 },
+        \\    .{ .id = 3, .double = 0 },
+        \\};
+        \\var first_two = items[0..2];
+        \\for (first_two) |item| { item.double = item.id; }
+        \\return first_two;
+    );
+    defer script.deinit();
+    var host = TestHost{};
+    defer host.deinit(std.testing.allocator);
+    var vm = Vm.init(std.testing.allocator, host.asHost());
+    defer vm.deinit();
+
+    const r = (try vm.run(&script)).?;
+    try std.testing.expectEqual(@as(usize, 2), r.array.items.len);
+    try std.testing.expectEqual(@as(i64, 1), r.array.items[0].object.get("double").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), r.array.items[1].object.get("double").?.integer);
+}
+
 test "Vm: if/else picks the right branch" {
     var script = try Script.parse(std.testing.allocator,
         \\var x = 0;
@@ -895,10 +1011,10 @@ test "Vm: != comparison" {
     try std.testing.expectEqual(@as(i64, 1), r.integer);
 }
 
-test "Vm: fmt with {} placeholders builds a string" {
+test "Vm: ++ stringifies non-string operands" {
     var script = try Script.parse(std.testing.allocator,
         \\const id = 42;
-        \\return @fmt("/item?id={}&v={}", id, "x");
+        \\return "/item?id=" ++ id ++ "&v=" ++ "x";
     );
     defer script.deinit();
     var host = TestHost{};
@@ -947,7 +1063,7 @@ test "Vm: HN-shaped script end-to-end" {
         \\@goto(.{ .url = "https://news.ycombinator.com" });
         \\const stories = @extract(.{ .items = .{ .{ .selector = ".athing", .fields = .{ .title = ".t", .id = "@id" } } } });
         \\for (stories.items) |story| {
-        \\    @goto(.{ .url = @fmt("https://news.ycombinator.com/item?id={}", story.id) });
+        \\    @goto(.{ .url = "https://news.ycombinator.com/item?id=" ++ story.id });
         \\    const comment = @extract(.{ .top = ".commtext" });
         \\    story.top_comment = comment.top;
         \\}

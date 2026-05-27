@@ -122,11 +122,14 @@ pub const driver_guidance =
     \\  file is not written and you'll get the parser diagnostics back.
     \\- The DSL is a subset of Zig run by a small interpreter: `const`/`var`
     \\  declarations, anonymous struct literals (`.{ .key = value }`) and
-    \\  array literals (`.{ a, b, c }`), `for (slice) |item| { … }` loops
-    \\  (the payload binds by reference — `item.x = y` persists into the
-    \\  source array), `if`/`else`, `return expr;`, member access, calls to
-    \\  the browser tools above, and the built-in `@fmt("…{}…", val, …)`
-    \\  for runtime string formatting (Zig's `++` is comptime-only).
+    \\  array literals (`.{ a, b, c }`), array indexing/slicing (`arr[i]`,
+    \\  `arr[0..n]` — `end` past the array length clamps), `for (slice)
+    \\  |item| { … }` loops (the payload binds by reference — `item.x = y`
+    \\  persists into the source array), `if`/`else`, `return expr;`,
+    \\  member access, and `++` for concat at runtime. Unlike real Zig,
+    \\  `++` here is fully runtime: array ++ array yields an array;
+    \\  otherwise both sides are stringified and joined (so `"id=" ++
+    \\  story.id` and `"n=" ++ count` just work).
     \\- Browser tools share the Zig-builtin namespace — every tool call is
     \\  `@name(.{ ... })`: `@goto(.{ .url = "https://x" })`,
     \\  `@click(.{ .selector = "#go" })`, `@extract(.{ .items = .{ .{
@@ -141,7 +144,7 @@ pub const driver_guidance =
     \\              .fields = .{ .title = ".titleline > a", .id = "@id" } } },
     \\      });
     \\      for (stories.items) |story| {
-    \\          @goto(.{ .url = @fmt("https://news.ycombinator.com/item?id={}", story.id) });
+    \\          @goto(.{ .url = "https://news.ycombinator.com/item?id=" ++ story.id });
     \\          const comment = @extract(.{ .top = ".commtext" });
     \\          story.top_comment = comment.top;
     \\      }

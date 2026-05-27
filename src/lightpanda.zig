@@ -233,6 +233,19 @@ pub fn runScript(app: *App, browser: *Browser, path: []const u8, writer: *std.Io
     const result = vm.run(&parsed) catch |err| {
         if (err == error.HostCallFailed) {
             log.fatal(.app, "script failed", .{ .reason = host.last_error_text orelse "host call failed" });
+            return err;
+        }
+        if (vm.error_node) |n| {
+            const loc = parsed.nodeLocation(n);
+            log.fatal(.app, "script error", .{
+                .err = err,
+                .path = path,
+                .line = loc.line,
+                .col = loc.column,
+                .msg = vm.error_msg orelse "",
+            });
+        } else {
+            log.fatal(.app, "script error", .{ .err = err, .path = path });
         }
         return err;
     };
