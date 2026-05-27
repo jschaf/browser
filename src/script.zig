@@ -122,8 +122,10 @@ pub const driver_guidance =
     \\Saving the replay artifact:
     \\- When you're done, call `saveScript({path, content})` with a Zig
     \\  program that would reproduce the same answer if run later by
-    \\  `lp run <path>`. The content is parse-validated; on syntax error the
-    \\  file is not written and you'll get the parser diagnostics back.
+    \\  `lp run <path>`. Use the `.lp` extension (Lightpanda replay) —
+    \\  these files are a Zig-DSL subset, not valid Zig source. The
+    \\  content is parse-validated; on syntax error the file is not
+    \\  written and you'll get the parser diagnostics back.
     \\- The DSL is a subset of Zig run by a small interpreter: `const`/`var`
     \\  declarations, anonymous struct literals (`.{ .key = value }`) and
     \\  array literals (`.{ a, b, c }`), array indexing/slicing (`arr[i]`,

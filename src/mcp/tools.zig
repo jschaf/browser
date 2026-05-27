@@ -30,7 +30,7 @@ const save_script_schema = browser_tools.minify(
     \\{
     \\  "type": "object",
     \\  "properties": {
-    \\    "path": { "type": "string", "description": "Relative path (no '..' segments) for the Zig DSL replay script. Parent directories must already exist. The file is overwritten atomically; if a same-named file is present, no `.bak` is taken." },
+    \\    "path": { "type": "string", "description": "Relative path (no '..' segments) for the Zig DSL replay script, conventionally `.lp` (Lightpanda replay — the content is a Zig subset, not valid Zig). Parent directories must already exist. The file is overwritten atomically; if a same-named file is present, no `.bak` is taken." },
     \\    "content": { "type": "string", "description": "Full Zig DSL source. Validated by parsing before write; a SyntaxError leaves the previous file untouched and the parser diagnostics surface to the caller." }
     \\  },
     \\  "required": ["path", "content"]
@@ -40,7 +40,7 @@ const save_script_schema = browser_tools.minify(
 const extra_tools = [_]McpTool{
     .{
         .name = "saveScript",
-        .description = "Persist a Zig-DSL replay script to disk. The content is parse-validated first via Zig's syntax parser; if it cannot be parsed, no file is written and the error is reported. On success, the file at `path` is overwritten atomically. Used at the end of a session to commit the final replay artifact that `lp run <path>` will later execute.",
+        .description = "Persist a Zig-DSL replay script to disk (conventionally `.lp` — the content is a Zig subset, not valid Zig source). The content is parse-validated first via Zig's syntax parser; if it cannot be parsed, no file is written and the error is reported. On success, the file at `path` is overwritten atomically. Used at the end of a session to commit the final replay artifact that `lp run <path>` will later execute.",
         .inputSchema = save_script_schema,
     },
 };
@@ -122,9 +122,6 @@ fn handleSaveScript(server: *Server, arena: std.mem.Allocator, id: std.json.Valu
         return sendErrorContent(server, id, "path must be relative and must not contain '..' segments");
     }
 
-    // Parse-validate before touching the filesystem. SyntaxError leaves the
-    // existing file (if any) intact — same contract as scriptHeal's atomic
-    // rewrite, just simpler because we don't carry forward prior content.
     var parsed = script.zigscript.Script.parse(arena, args.content) catch |err| {
         const msg = std.fmt.allocPrint(arena, "failed to parse script: {s}", .{@errorName(err)}) catch @errorName(err);
         return sendErrorContent(server, id, msg);
@@ -284,7 +281,7 @@ test "MCP - saveScript rejects unsafe path" {
     defer server.deinit();
 
     const msg =
-        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"saveScript","arguments":{"path":"../escape.zig","content":"return 1;"}}}
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"saveScript","arguments":{"path":"../escape.lp","content":"return 1;"}}}
     ;
     try router.handleMessage(server, testing.arena_allocator, msg);
     try testing.expect(std.mem.indexOf(u8, out.written(), "must be relative") != null);
@@ -299,7 +296,7 @@ test "MCP - saveScript rejects content that fails to parse" {
     // `const = ;` is the canonical bad-syntax fixture; the parser sets
     // ast.errors and we surface SyntaxError.
     const msg =
-        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"saveScript","arguments":{"path":"x.zig","content":"const = ;"}}}
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"saveScript","arguments":{"path":"x.lp","content":"const = ;"}}}
     ;
     try router.handleMessage(server, testing.arena_allocator, msg);
     try testing.expect(std.mem.indexOf(u8, out.written(), "failed to parse script") != null);
@@ -320,7 +317,7 @@ test "MCP - saveScript writes valid content to disk" {
     // tmp tree.
     const path = try std.fmt.allocPrint(
         testing.arena_allocator,
-        ".zig-cache/tmp/{s}/script.zig",
+        ".zig-cache/tmp/{s}/script.lp",
         .{tmp.sub_path},
     );
     const content = "goto(\"https://example.com\");\nreturn 1;\n";
@@ -334,7 +331,7 @@ test "MCP - saveScript writes valid content to disk" {
     try testing.expect(std.mem.indexOf(u8, out.written(), "\"isError\":true") == null);
     try testing.expect(std.mem.indexOf(u8, out.written(), "saved ") != null);
 
-    const file = try tmp.dir.openFile("script.zig", .{});
+    const file = try tmp.dir.openFile("script.lp", .{});
     defer file.close();
     var buf: [256]u8 = undefined;
     const n = try file.readAll(&buf);

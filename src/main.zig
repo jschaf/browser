@@ -185,7 +185,7 @@ fn run(allocator: Allocator, main_arena: Allocator) !void {
         },
         .run => |opts| {
             const script_path = opts.script_file orelse {
-                log.fatal(.app, "missing script argument", .{ .hint = "usage: lightpanda run <script.zig>" });
+                log.fatal(.app, "missing script argument", .{ .hint = "usage: lightpanda run <script.lp>" });
                 return args.printUsageAndExit(.run, false);
             };
             log.debug(.app, "startup", .{ .mode = "run", .script = script_path });
