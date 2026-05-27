@@ -18,10 +18,8 @@
 
 //! Cached, comptime metadata about each browser tool — name,
 //! description, required fields, hint slots, JSON schema. Used by the
-//! agent REPL (completion, hints, builtin help), by `zigscript`'s
-//! positional-arg coercion (which looks up `required` to expand
-//! `goto("url")` into `{url: "url"}`), and by the LLM tool surface
-//! (`Schema.all()` is projected into provider-side ProviderTool
+//! agent REPL (completion, hints, builtin help) and the LLM tool
+//! surface (`Schema.all()` is projected into provider-side ProviderTool
 //! definitions). `Schema.all()` is the lazy process-wide cache.
 
 const std = @import("std");
@@ -46,12 +44,11 @@ pub const FieldEntry = struct {
     field_type: FieldType,
 };
 
-/// Slot rendered in REPL hint text: `<name>` for required, `[name]` for
-/// optional.
+/// Slot rendered in REPL hint text: `<.name>` for required,
+/// `[.name]` for optional.
 pub const HintSlot = struct {
     name: []const u8,
     required: bool,
-    fragment: []const u8,
 };
 
 /// Asserted at schema build time so adding a tool with more fields fails loud.
@@ -169,20 +166,12 @@ fn buildHints(arena: std.mem.Allocator, required: []const []const u8, fields: []
     var idx: usize = 0;
     defer std.debug.assert(idx == out.len);
     for (required) |name| {
-        out[idx] = .{
-            .name = name,
-            .required = true,
-            .fragment = try std.fmt.allocPrint(arena, "<{s}>", .{name}),
-        };
+        out[idx] = .{ .name = name, .required = true };
         idx += 1;
     }
     for (fields) |f| {
         if (containsName(required, f.name)) continue;
-        out[idx] = .{
-            .name = f.name,
-            .required = false,
-            .fragment = try std.fmt.allocPrint(arena, "[{s}]", .{f.name}),
-        };
+        out[idx] = .{ .name = f.name, .required = false };
         idx += 1;
     }
     return out;

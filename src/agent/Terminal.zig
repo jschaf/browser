@@ -340,38 +340,6 @@ fn classifyCursor(text_in: []const u8) CursorContext {
     return .{ .identifier = partial };
 }
 
-/// Each top-level comma marks one positional arg already supplied to
-/// the surrounding call; nested-struct commas don't count.
-fn topLevelCommas(body: []const u8) usize {
-    var depth: usize = 0;
-    var in_string: ?u8 = null;
-    var n: usize = 0;
-    var i: usize = 0;
-    while (i < body.len) : (i += 1) {
-        const ch = body[i];
-        if (in_string) |q| {
-            if (ch == '\\' and i + 1 < body.len) {
-                i += 1;
-                continue;
-            }
-            if (ch == q) in_string = null;
-            continue;
-        }
-        switch (ch) {
-            '"', '\'' => in_string = ch,
-            '(', '[', '{' => depth += 1,
-            ')', ']', '}' => if (depth > 0) {
-                depth -= 1;
-            },
-            ',' => if (depth == 0) {
-                n += 1;
-            },
-            else => {},
-        }
-    }
-    return n;
-}
-
 /// True iff `text` ends inside an open `"…` or `'…` string literal.
 /// Multi-line `\\` raw strings aren't tracked — not relevant for cursor
 /// context.
@@ -402,9 +370,9 @@ const CallContext = struct {
 /// If the cursor sits inside the innermost unmatched `(` whose preceding
 /// identifier is a known callable, return that context. Single level
 /// only — nested calls aren't handled.
-fn callContextBefore(text: []const u8, cursor_offset: usize) ?CallContext {
+fn callContextBefore(text: []const u8, scan_from: usize) ?CallContext {
     var depth: i32 = 0;
-    var i = cursor_offset;
+    var i = scan_from;
     var open_paren: ?usize = null;
     var in_string: ?u8 = null;
     while (i > 0) {
@@ -442,7 +410,7 @@ fn callContextBefore(text: []const u8, cursor_offset: usize) ?CallContext {
     const name = text[name_start..name_end];
     if (!isKnownCallable(name)) return null;
 
-    return .{ .name = name, .body = text[lp_idx + 1 .. cursor_offset] };
+    return .{ .name = name, .body = text[lp_idx + 1 ..] };
 }
 
 // --- Completer ------------------------------------------------------------
@@ -482,7 +450,7 @@ fn completionCallback(cenv: ?*c.ic_completion_env_t, prefix: [*c]const u8) callc
     var buf: [completion_buf_len:0]u8 = undefined;
     const ctx = classifyCursor(input);
     switch (ctx) {
-        .none, .call_args => return,
+        .none => return,
         .env_var => |partial| addEnvVarCompletions(cenv, &buf, input, partial),
         .identifier => |partial| {
             // Empty partial would dump every callable name; require a
@@ -490,9 +458,31 @@ fn completionCallback(cenv: ?*c.ic_completion_env_t, prefix: [*c]const u8) callc
             if (partial.len == 0) return;
             const head = input[0 .. input.len - partial.len];
             for (all_callable_names) |name| {
-                addPrefixedCompletion(cenv, &buf, input, head, name, "(", partial);
+                addPrefixedCompletion(cenv, &buf, input, head, name, "(.{ ", partial);
             }
         },
+        .call_args => |cc| addStructFieldCompletions(cenv, &buf, input, cc),
+    }
+}
+
+fn addStructFieldCompletions(
+    cenv: ?*c.ic_completion_env_t,
+    buf: *[completion_buf_len:0]u8,
+    input: []const u8,
+    cc: anytype,
+) void {
+    const schema = Schema.findByName(cc.name) orelse return;
+    const inner_start = findOpenStructLiteral(cc.body) orelse return;
+    const struct_body = cc.body[inner_start..];
+    const pk = partialKey(lastSegment(struct_body)) orelse return;
+
+    var filled_buf: [Schema.max_hint_slots][]const u8 = undefined;
+    const filled = parseFilledFields(struct_body, &filled_buf);
+
+    const head = input[0 .. input.len - pk.len];
+    for (schema.hints) |slot| {
+        if (sliceContainsString(filled, slot.name)) continue;
+        addPrefixedCompletion(cenv, buf, input, head, slot.name, " = ", pk);
     }
 }
 
@@ -523,56 +513,129 @@ fn hintsCallback(input_c: [*c]const u8, arg: ?*anyopaque) callconv(.c) [*c]const
     }
 }
 
-/// Dispatch the hint shape based on whether the cursor is inside a
-/// `.{ … }` struct literal or directly in the call's positional slot.
+/// Render a hint for a call whose arg list the cursor is inside. Every
+/// tool takes a single struct literal — inside one we show the next
+/// unfilled field; before one is opened we show the whole skeleton
+/// wrapped in `.{ … }` so the user (or LLM) sees the shape to type.
 fn renderCallHint(schema: *const Schema, body: []const u8) error{Overflow}![*c]const u8 {
     if (findOpenStructLiteral(body)) |inner_start| {
         return renderStructHint(schema, body[inner_start..]);
     }
-    // Positional: only single-required tools accept a bare value, and the
-    // hint only fires before any comma (`,` makes the call invalid Zig).
-    if (schema.required.len != 1) return null;
-    if (topLevelCommas(body) > 0) return null;
-    return writePositional(schema.hints[0]);
+    // Only show the wrapped skeleton when nothing has been typed yet;
+    // otherwise we'd hint over a malformed call.
+    const trimmed = std.mem.trim(u8, body, &std.ascii.whitespace);
+    if (trimmed.len != 0) return null;
+    return writeWrappedSkeleton(schema.hints);
 }
 
-/// Inside `.{ …<cursor>`: render a struct-form hint. Empty body → all
-/// slots comma-joined as `<.a>, [.b], [.c]`. Non-empty → next unfilled
-/// slot as ` <.name>` / ` [.name]`.
+/// Inside `.{ …<cursor>`: render the next bit of hint text. Behaviour:
+///   - empty body → show full skeleton (`<.a>, [.b], [.c]`)
+///   - typing a `.key` partial → complete to the matching field + ` = …`
+///   - mid-value (last non-ws char isn't `,`) → suppress
+///   - just after `,` → show remaining unfilled fields
 fn renderStructHint(schema: *const Schema, struct_body: []const u8) error{Overflow}![*c]const u8 {
-    const trimmed = std.mem.trim(u8, struct_body, &std.ascii.whitespace);
+    const trimmed = std.mem.trimRight(u8, struct_body, &std.ascii.whitespace);
     if (trimmed.len == 0) {
-        return writeAllStructSlots(schema.hints);
+        return writeStructSlots(schema.hints, &.{}, false);
     }
     var filled_buf: [Schema.max_hint_slots][]const u8 = undefined;
     const filled = parseFilledFields(struct_body, &filled_buf);
-    for (schema.hints) |slot| {
-        if (sliceContainsString(filled, slot.name)) continue;
-        return writeStructSlot(slot, true);
+
+    if (partialKey(lastSegment(struct_body))) |pk| {
+        for (schema.hints) |slot| {
+            if (sliceContainsString(filled, slot.name)) continue;
+            if (!std.ascii.startsWithIgnoreCase(slot.name, pk)) continue;
+            const text = std.fmt.bufPrintZ(&hint_buf, "{s} = …", .{slot.name[pk.len..]}) catch return error.Overflow;
+            return text.ptr;
+        }
+        return null;
     }
-    return null;
+
+    if (trimmed[trimmed.len - 1] != ',') return null;
+    return writeStructSlots(schema.hints, filled, false);
 }
 
-/// Write a single ` <.name>` / ` [.name]` slot with a leading space.
-fn writeStructSlot(slot: Schema.HintSlot, leading_space: bool) error{Overflow}![*c]const u8 {
-    const open: u8 = if (slot.required) '<' else '[';
-    const close: u8 = if (slot.required) '>' else ']';
-    const text = if (leading_space)
-        std.fmt.bufPrintZ(&hint_buf, " {c}.{s}{c}", .{ open, slot.name, close }) catch return error.Overflow
-    else
-        std.fmt.bufPrintZ(&hint_buf, "{c}.{s}{c}", .{ open, slot.name, close }) catch return error.Overflow;
-    return text.ptr;
+/// Return the slice of `body` after the most recent depth-0 comma (or
+/// the whole body if there isn't one). Strings, nested braces/brackets
+/// are skipped — commas inside them don't split.
+fn lastSegment(body: []const u8) []const u8 {
+    var depth: u32 = 0;
+    var in_string: ?u8 = null;
+    var last_comma: ?usize = null;
+    var i: usize = 0;
+    while (i < body.len) : (i += 1) {
+        const ch = body[i];
+        if (in_string) |q| {
+            if (ch == '\\' and i + 1 < body.len) {
+                i += 1;
+                continue;
+            }
+            if (ch == q) in_string = null;
+            continue;
+        }
+        switch (ch) {
+            '"', '\'' => in_string = ch,
+            '(', '[', '{' => depth += 1,
+            ')', ']', '}' => if (depth > 0) {
+                depth -= 1;
+            },
+            ',' => if (depth == 0) {
+                last_comma = i;
+            },
+            else => {},
+        }
+    }
+    const start = if (last_comma) |lc| lc + 1 else 0;
+    return body[start..];
 }
 
-fn writeAllStructSlots(slots: []const Schema.HintSlot) error{Overflow}![*c]const u8 {
-    if (slots.len == 0) return null;
+/// If the segment looks like `[ws].IDENT[ws]` with no `=` yet, return
+/// the identifier (without the leading `.`). Returns null when the user
+/// has moved past the key — e.g. typed `=`, opened a value, or there's
+/// no leading `.` at all.
+fn partialKey(segment: []const u8) ?[]const u8 {
+    const t = std.mem.trim(u8, segment, &std.ascii.whitespace);
+    if (t.len == 0 or t[0] != '.') return null;
+    var end: usize = 1;
+    while (end < t.len) : (end += 1) {
+        const ch = t[end];
+        if (!std.ascii.isAlphanumeric(ch) and ch != '_') break;
+    }
+    if (end < t.len) {
+        const rest = std.mem.trimLeft(u8, t[end..], &std.ascii.whitespace);
+        if (rest.len > 0) return null;
+    }
+    return t[1..end];
+}
+
+/// Render the slots not in `filled`, comma-joined. `wrap` surrounds the
+/// list with ` .{ … }` for the call-skeleton hint; otherwise the list is
+/// emitted with a single leading space (isocline glues the hint directly
+/// onto the typed text).
+fn writeStructSlots(
+    slots: []const Schema.HintSlot,
+    filled: []const []const u8,
+    wrap: bool,
+) error{Overflow}![*c]const u8 {
+    var remaining: usize = 0;
+    for (slots) |s| {
+        if (!sliceContainsString(filled, s.name)) remaining += 1;
+    }
+    if (remaining == 0) return null;
+
     const cap = hint_buf.len - 1;
     var pos: usize = 0;
-    for (slots, 0..) |slot, i| {
-        const sep = if (i == 0) "" else ", ";
+    const prefix = if (wrap) " .{ " else " ";
+    if (pos + prefix.len > cap) return error.Overflow;
+    @memcpy(hint_buf[pos..][0..prefix.len], prefix);
+    pos += prefix.len;
+    var emitted: usize = 0;
+    for (slots) |slot| {
+        if (sliceContainsString(filled, slot.name)) continue;
+        const sep = if (emitted == 0) "" else ", ";
         const open: u8 = if (slot.required) '<' else '[';
         const close: u8 = if (slot.required) '>' else ']';
-        const piece_len = sep.len + 3 + slot.name.len; // "X.Y"...Z = open + '.' + name + close
+        const piece_len = sep.len + 3 + slot.name.len;
         if (pos + piece_len > cap) return error.Overflow;
         @memcpy(hint_buf[pos..][0..sep.len], sep);
         pos += sep.len;
@@ -584,15 +647,18 @@ fn writeAllStructSlots(slots: []const Schema.HintSlot) error{Overflow}![*c]const
         pos += slot.name.len;
         hint_buf[pos] = close;
         pos += 1;
+        emitted += 1;
     }
+    const suffix = if (wrap) " }" else "";
+    if (pos + suffix.len > cap) return error.Overflow;
+    @memcpy(hint_buf[pos..][0..suffix.len], suffix);
+    pos += suffix.len;
     hint_buf[pos] = 0;
     return @ptrCast(&hint_buf);
 }
 
-/// Bare positional value (no struct literal): ` <url>` etc.
-fn writePositional(slot: Schema.HintSlot) error{Overflow}![*c]const u8 {
-    const text = std.fmt.bufPrintZ(&hint_buf, " {s}", .{slot.fragment}) catch return error.Overflow;
-    return text.ptr;
+fn writeWrappedSkeleton(slots: []const Schema.HintSlot) error{Overflow}![*c]const u8 {
+    return writeStructSlots(slots, &.{}, true);
 }
 
 /// Find the byte offset just after the depth-0 `.{` that's still open at
@@ -684,7 +750,7 @@ fn parseFilledFields(body: []const u8, buf: [][]const u8) [][]const u8 {
     return buf[0..n];
 }
 
-fn sliceContainsString(haystack: [][]const u8, needle: []const u8) bool {
+fn sliceContainsString(haystack: []const []const u8, needle: []const u8) bool {
     for (haystack) |n| if (std.mem.eql(u8, n, needle)) return true;
     return false;
 }

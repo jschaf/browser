@@ -201,12 +201,11 @@ pub const Host = struct {
 /// session. Routes each host call through `lp.tools.call`, doing two
 /// pieces of impedance matching:
 ///
-///   1. Argument shape. The DSL passes positional values; the existing
-///      tool surface expects a single JSON object whose fields match
-///      `Schema.required`. For single-required tools, a positional
-///      argument (e.g. `goto("https://x")`) is wrapped into
-///      `{ <required_field>: <arg> }`. A struct-literal argument
-///      (`fill(.{ .selector = "#x", .value = "y" })`) is passed through.
+///   1. Argument shape. Every tool call passes a single struct literal
+///      (`goto(.{ .url = "https://x" })`), which becomes the JSON object
+///      `lp.tools.call` expects. `extract` is the one twist — its struct
+///      is the user's output schema, so we stringify it and rewrap as
+///      `{ schema: "<json>" }`.
 ///
 ///   2. Result shape. `extract` returns a JSON-stringified result —
 ///      decode back to a `Value` so scripts can navigate it. Other tools
@@ -245,18 +244,16 @@ pub const RealHost = struct {
 };
 
 /// Convert DSL-shaped args to the single `?std.json.Value` arguments
-/// blob `browser_tools.call` expects. `extract` is special-cased: it
-/// expects a JSON string in `.schema`, but in the DSL the natural form
-/// is a struct literal — stringify and rewrap. Other tools take either
-/// a struct literal (passed through) or a positional value (wrapped
-/// into `{ <required_field>: <arg> }` when the schema has exactly one
-/// required field).
+/// blob `browser_tools.call` expects. Tools take a single struct literal,
+/// which we pass through unchanged. `extract` is the exception — its
+/// struct is the user's output schema, so we stringify it and rewrap as
+/// `{ schema: "<json>" }`.
 pub fn coerceArgs(arena: std.mem.Allocator, tool: BrowserTool, args: []const Value) RuntimeError!?Value {
     if (args.len == 0) return null;
     if (args.len != 1) return error.BadArgCount;
+    if (args[0] != .object) return error.BadArgType;
 
     if (tool == .extract) {
-        if (args[0] != .object) return error.BadArgType;
         var aw: std.Io.Writer.Allocating = .init(arena);
         std.json.Stringify.value(args[0], .{}, &aw.writer) catch return error.BadArgType;
         var obj: std.json.ObjectMap = .init(arena);
@@ -264,13 +261,7 @@ pub fn coerceArgs(arena: std.mem.Allocator, tool: BrowserTool, args: []const Val
         return Value{ .object = obj };
     }
 
-    if (args[0] == .object) return args[0];
-
-    const schema = &Schema.all()[@intFromEnum(tool)];
-    if (schema.required.len != 1) return error.BadArgType;
-    var obj: std.json.ObjectMap = .init(arena);
-    try obj.put(schema.required[0], args[0]);
-    return Value{ .object = obj };
+    return args[0];
 }
 
 /// Tool output is a `[]const u8`. For `extract`, that's a JSON blob —
@@ -421,7 +412,7 @@ pub const Vm = struct {
                 return self.evalIf(ast, i);
             },
             .call_one, .call_one_comma, .call, .call_comma => {
-                // Bare expression statement (e.g. `goto("…");`).
+                // Bare expression statement (e.g. `goto(.{ .url = "…" });`).
                 _ = try self.evalExpr(ast, node);
                 return null;
             },
@@ -694,8 +685,10 @@ const TestHost = struct {
         }
         if (std.mem.eql(u8, name, "goto")) {
             if (args.len != 1) return error.BadArgCount;
-            if (args[0] != .string) return error.BadArgType;
-            try self.gotos.append(std.testing.allocator, try std.testing.allocator.dupe(u8, args[0].string));
+            if (args[0] != .object) return error.BadArgType;
+            const url = args[0].object.get("url") orelse return error.BadArgType;
+            if (url != .string) return error.BadArgType;
+            try self.gotos.append(std.testing.allocator, try std.testing.allocator.dupe(u8, url.string));
             return .{ .null = {} };
         }
         if (std.mem.eql(u8, name, "extract")) {
@@ -950,10 +943,10 @@ test "Vm: HN-shaped script end-to-end" {
     };
 
     var script = try Script.parse(allocator,
-        \\goto("https://news.ycombinator.com");
+        \\goto(.{ .url = "https://news.ycombinator.com" });
         \\const stories = extract(.{ .items = .{ .{ .selector = ".athing", .fields = .{ .title = ".t", .id = "@id" } } } });
         \\for (stories.items) |story| {
-        \\    goto(fmt("https://news.ycombinator.com/item?id={}", story.id));
+        \\    goto(.{ .url = fmt("https://news.ycombinator.com/item?id={}", story.id) });
         \\    const comment = extract(.{ .top = ".commtext" });
         \\    story.top_comment = comment.top;
         \\}

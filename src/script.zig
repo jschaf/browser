@@ -127,22 +127,20 @@ pub const driver_guidance =
     \\  source array), `if`/`else`, `return expr;`, member access, calls to
     \\  the browser tools above, and the built-in `fmt("…{}…", val, …)` for
     \\  runtime string formatting (Zig's `++` is comptime-only).
-    \\- Pass selectors and schemas as struct literals — `goto("https://x")`,
+    \\- Every tool takes a single struct literal — `goto(.{ .url = "https://x" })`,
     \\  `click(.{ .selector = "#go" })`, `extract(.{ .items = .{ .{
-    \\  .selector = ".row", .fields = .{ .title = "h2" } } } })`. The
-    \\  positional shorthand only works for tools with exactly one required
-    \\  field (`goto(url)`, `markdown(selector?)`, …). Everything else takes
-    \\  a struct.
+    \\  .selector = ".row", .fields = .{ .title = "h2" } } } })`. No
+    \\  positional shorthand.
     \\- `extract` returns an object you can field-access and assign into.
     \\  Iteration + per-item enrichment is the canonical pattern:
     \\
-    \\      goto("https://news.ycombinator.com");
+    \\      goto(.{ .url = "https://news.ycombinator.com" });
     \\      const stories = extract(.{
     \\          .items = .{ .{ .selector = ".athing",
     \\              .fields = .{ .title = ".titleline > a", .id = "@id" } } },
     \\      });
     \\      for (stories.items) |story| {
-    \\          goto(fmt("https://news.ycombinator.com/item?id={}", story.id));
+    \\          goto(.{ .url = fmt("https://news.ycombinator.com/item?id={}", story.id) });
     \\          const comment = extract(.{ .top = ".commtext" });
     \\          story.top_comment = comment.top;
     \\      }
