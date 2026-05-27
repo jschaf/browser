@@ -59,7 +59,7 @@ fn call(
     const tool = std.meta.stringToEnum(BrowserTool, name) orelse return error.UnknownFunction;
     const tool_args = try zigscript.coerceArgs(arena, tool, args);
 
-    self.terminal.beginTool(name, "");
+    self.terminal.beginTool(name, formatArgs(arena, args));
     const result = browser_tools.call(arena, self.session, self.registry, name, tool_args) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
@@ -145,6 +145,12 @@ fn printHelpFor(self: *ReplHost, name: []const u8) void {
         const marker: []const u8 = if (required) "*" else " ";
         self.terminal.printInfo("  {s} {s} ({s})", .{ marker, f.name, @tagName(f.field_type) });
     }
+}
+
+fn formatArgs(arena: std.mem.Allocator, args: []const zigscript.Value) []const u8 {
+    if (args.len == 0) return "";
+    if (args[0] != .object) return "";
+    return std.json.Stringify.valueAlloc(arena, args[0], .{}) catch "";
 }
 
 fn firstSentence(text: []const u8) []const u8 {
