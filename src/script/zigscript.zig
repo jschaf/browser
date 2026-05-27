@@ -82,29 +82,15 @@ pub const Script = struct {
     body: Ast.Node.Index,
 
     pub fn parse(allocator: std.mem.Allocator, user_source: []const u8) ParseError!Script {
-        const wrapped_len = wrap_prefix.len + user_source.len + wrap_suffix.len;
-        const buf = try allocator.allocSentinel(u8, wrapped_len, 0);
-        errdefer allocator.free(buf);
-        @memcpy(buf[0..wrap_prefix.len], wrap_prefix);
-        @memcpy(buf[wrap_prefix.len..][0..user_source.len], user_source);
-        @memcpy(buf[wrap_prefix.len + user_source.len ..][0..wrap_suffix.len], wrap_suffix);
-
-        var ast = try Ast.parse(allocator, buf, .zig);
-        errdefer ast.deinit(allocator);
-
-        if (ast.errors.len > 0) return error.SyntaxError;
-
-        const root_decls = ast.rootDecls();
-        std.debug.assert(root_decls.len == 1);
-        const fn_node = root_decls[0];
-        std.debug.assert(ast.nodeTag(fn_node) == .fn_decl);
-        const body = ast.nodeData(fn_node).node_and_node[1];
-
-        return .{
-            .allocator = allocator,
-            .source = buf,
-            .ast = ast,
-            .body = body,
+        // With a null err_writer the writer-error branch is unreachable; the
+        // function only allocates and parses.
+        const outcome = parseStatus(allocator, user_source, null) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => unreachable,
+        };
+        return switch (outcome) {
+            .ok => |s| s,
+            .incomplete, .syntax_error => error.SyntaxError,
         };
     }
 
@@ -120,6 +106,98 @@ pub const Script = struct {
         return wrapped_offset - wrap_prefix.len;
     }
 };
+
+/// Three-state parse outcome the REPL needs. `incomplete` means the
+/// parser failed but every non-note error points past the end of the
+/// user's typed input (i.e. into the wrapper's tail) — so the user is
+/// mid-block and we should keep buffering. `syntax_error` means a real
+/// error landed inside the typed text. Already-printed if `err_writer`
+/// was non-null; the union itself carries no error payload.
+pub const ParseOutcome = union(enum) {
+    ok: Script,
+    incomplete,
+    syntax_error,
+};
+
+/// Parse `user_source` wrapped in the standard stub function and report
+/// whether it's a complete program, mid-typing, or a real syntax error.
+///
+/// When `err_writer` is non-null, the first non-note error is rendered
+/// to it before returning `.syntax_error` (line + column + Zig's own
+/// error message). Callers that don't need pretty errors pass `null`.
+///
+/// Lifetime: `.ok` returns a Script owning its own buffer + AST (caller
+/// deinits). `.incomplete` and `.syntax_error` clean up internally.
+pub fn parseStatus(
+    allocator: std.mem.Allocator,
+    user_source: []const u8,
+    err_writer: ?*std.Io.Writer,
+) (ParseError || std.Io.Writer.Error)!ParseOutcome {
+    const wrapped_len = wrap_prefix.len + user_source.len + wrap_suffix.len;
+    const buf = try allocator.allocSentinel(u8, wrapped_len, 0);
+    errdefer allocator.free(buf);
+    @memcpy(buf[0..wrap_prefix.len], wrap_prefix);
+    @memcpy(buf[wrap_prefix.len..][0..user_source.len], user_source);
+    @memcpy(buf[wrap_prefix.len + user_source.len ..][0..wrap_suffix.len], wrap_suffix);
+
+    var ast = try Ast.parse(allocator, buf, .zig);
+    errdefer ast.deinit(allocator);
+
+    if (ast.errors.len == 0) {
+        const root_decls = ast.rootDecls();
+        std.debug.assert(root_decls.len == 1);
+        const fn_node = root_decls[0];
+        std.debug.assert(ast.nodeTag(fn_node) == .fn_decl);
+        const body = ast.nodeData(fn_node).node_and_node[1];
+        return .{ .ok = .{
+            .allocator = allocator,
+            .source = buf,
+            .ast = ast,
+            .body = body,
+        } };
+    }
+
+    // Classify: incomplete iff every non-note error's token starts at or
+    // past the user-input cutoff (i.e. error is in the wrapper's tail or
+    // pointing at the appended `}`/EOF). Any error inside the user's
+    // typed bytes is a real syntax error.
+    const user_end = wrap_prefix.len + user_source.len;
+    var has_user_error = false;
+    var first_err: ?Ast.Error = null;
+    for (ast.errors) |err| {
+        if (err.is_note) continue;
+        if (first_err == null) first_err = err;
+        // `token_is_prev` means the error blames the token *before* the
+        // offending one (parser convention for "expected X after this");
+        // follow it to the real offender.
+        const offender = if (err.token_is_prev) err.token + 1 else err.token;
+        if (ast.tokenStart(offender) < user_end) {
+            has_user_error = true;
+            break;
+        }
+    }
+
+    if (!has_user_error) {
+        ast.deinit(allocator);
+        allocator.free(buf);
+        return .incomplete;
+    }
+
+    if (err_writer) |w| {
+        const err = first_err.?;
+        const loc = ast.tokenLocation(0, err.token);
+        // Subtract the wrapper's leading `pub fn …() void {\n` so the
+        // line number matches what the user typed.
+        const user_line = if (loc.line >= 1) loc.line else 0;
+        try w.print("line {d}:{d}: ", .{ user_line, loc.column + 1 });
+        try ast.renderError(err, w);
+        try w.writeByte('\n');
+    }
+
+    ast.deinit(allocator);
+    allocator.free(buf);
+    return .syntax_error;
+}
 
 pub const Host = struct {
     context: *anyopaque,
@@ -171,48 +249,48 @@ pub const RealHost = struct {
         }
         return try decodeResult(arena, tool, result.text);
     }
+};
 
-    /// Convert DSL-shaped args to the single `?std.json.Value` arguments
-    /// blob `browser_tools.call` expects.
-    fn coerceArgs(arena: std.mem.Allocator, tool: BrowserTool, args: []const Value) RuntimeError!?Value {
-        if (args.len == 0) return null;
-        if (args.len != 1) return error.BadArgCount;
+/// Convert DSL-shaped args to the single `?std.json.Value` arguments
+/// blob `browser_tools.call` expects. `extract` is special-cased: it
+/// expects a JSON string in `.schema`, but in the DSL the natural form
+/// is a struct literal — stringify and rewrap. Other tools take either
+/// a struct literal (passed through) or a positional value (wrapped
+/// into `{ <required_field>: <arg> }` when the schema has exactly one
+/// required field).
+pub fn coerceArgs(arena: std.mem.Allocator, tool: BrowserTool, args: []const Value) RuntimeError!?Value {
+    if (args.len == 0) return null;
+    if (args.len != 1) return error.BadArgCount;
 
-        // `extract` is special-cased: today's tool expects a JSON string
-        // in `.schema`, but in the DSL the natural form is a struct
-        // literal. Stringify and rewrap so the script reads naturally.
-        if (tool == .extract) {
-            if (args[0] != .object) return error.BadArgType;
-            var aw: std.Io.Writer.Allocating = .init(arena);
-            std.json.Stringify.value(args[0], .{}, &aw.writer) catch return error.BadArgType;
-            var obj: std.json.ObjectMap = .init(arena);
-            try obj.put("schema", .{ .string = aw.written() });
-            return Value{ .object = obj };
-        }
-
-        if (args[0] == .object) return args[0];
-
-        // Positional shorthand: only works when the schema has exactly
-        // one required field (`goto(url)`, `markdown(selector?)`, …).
-        const schema = &Schema.all()[@intFromEnum(tool)];
-        if (schema.required.len != 1) return error.BadArgType;
+    if (tool == .extract) {
+        if (args[0] != .object) return error.BadArgType;
+        var aw: std.Io.Writer.Allocating = .init(arena);
+        std.json.Stringify.value(args[0], .{}, &aw.writer) catch return error.BadArgType;
         var obj: std.json.ObjectMap = .init(arena);
-        try obj.put(schema.required[0], args[0]);
+        try obj.put("schema", .{ .string = aw.written() });
         return Value{ .object = obj };
     }
 
-    /// Tool output is a `[]const u8`. For `extract`, that's a JSON
-    /// blob — parse it back so scripts can field-access the result.
-    /// Tools with no payload (`goto`, `click`, …) return `.null`. The
-    /// rest surface as strings.
-    fn decodeResult(arena: std.mem.Allocator, tool: BrowserTool, text: []const u8) RuntimeError!Value {
-        if (tool == .extract) {
-            return std.json.parseFromSliceLeaky(Value, arena, text, .{}) catch return error.BadArgType;
-        }
-        if (!tool.producesData()) return Value{ .null = {} };
-        return Value{ .string = try arena.dupe(u8, text) };
+    if (args[0] == .object) return args[0];
+
+    const schema = &Schema.all()[@intFromEnum(tool)];
+    if (schema.required.len != 1) return error.BadArgType;
+    var obj: std.json.ObjectMap = .init(arena);
+    try obj.put(schema.required[0], args[0]);
+    return Value{ .object = obj };
+}
+
+/// Tool output is a `[]const u8`. For `extract`, that's a JSON blob —
+/// parse it back so scripts can field-access the result. Tools with no
+/// payload (`goto`, `click`, …) return `.null`. The rest surface as
+/// strings.
+pub fn decodeResult(arena: std.mem.Allocator, tool: BrowserTool, text: []const u8) RuntimeError!Value {
+    if (tool == .extract) {
+        return std.json.parseFromSliceLeaky(Value, arena, text, .{}) catch return error.BadArgType;
     }
-};
+    if (!tool.producesData()) return Value{ .null = {} };
+    return Value{ .string = try arena.dupe(u8, text) };
+}
 
 /// Built-in host functions handled before delegating to `Host.callFn`.
 /// `fmt` is in-vm so the host doesn't have to redo runtime string
@@ -374,7 +452,10 @@ pub const Vm = struct {
                 const fd = ast.nodeData(lhs).node_and_token;
                 const parent = try self.lvaluePtr(ast, fd[0]);
                 if (parent.* != .object) return error.BadFieldAccess;
-                const field = ast.tokenSlice(fd[1]);
+                // Dupe the field name into the Vm arena — the Script that
+                // owns ast.source may be deinit'd long before the object
+                // (REPL: one Script per input, env outlives them all).
+                const field = try self.arena.allocator().dupe(u8, ast.tokenSlice(fd[1]));
                 try parent.object.put(field, rhs_val);
                 return null;
             },
@@ -543,7 +624,10 @@ pub const Vm = struct {
             // `.`, NAME, `=`. The value's first token has index N; the
             // name is at N-2.
             const value_first_tok = ast.firstToken(field_node);
-            const name = ast.tokenSlice(value_first_tok - 2);
+            // Dupe the field name into the Vm arena — `ast.tokenSlice`
+            // aliases into `Script.source`, which the REPL deinits per
+            // input while the resulting object outlives many inputs.
+            const name = try arena.dupe(u8, ast.tokenSlice(value_first_tok - 2));
             const val = try self.evalExpr(ast, field_node);
             try obj.put(name, val);
         }
@@ -639,6 +723,26 @@ const TestHost = struct {
         return .{ .context = @ptrCast(self), .callFn = call };
     }
 };
+
+test "parseStatus: incomplete on open brace" {
+    const outcome = try parseStatus(std.testing.allocator, "for (xs) |x| {", null);
+    try std.testing.expect(outcome == .incomplete);
+}
+
+test "parseStatus: incomplete on open paren" {
+    const outcome = try parseStatus(std.testing.allocator, "goto(", null);
+    try std.testing.expect(outcome == .incomplete);
+}
+
+test "parseStatus: incomplete on dangling binary op" {
+    const outcome = try parseStatus(std.testing.allocator, "const x = 1 +", null);
+    try std.testing.expect(outcome == .incomplete);
+}
+
+test "parseStatus: syntax_error on real malformed input" {
+    const outcome = try parseStatus(std.testing.allocator, "const x = ;", null);
+    try std.testing.expect(outcome == .syntax_error);
+}
 
 test "Vm: return literal" {
     var script = try Script.parse(std.testing.allocator, "return \"hello\";");

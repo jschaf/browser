@@ -16,20 +16,21 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Replay-artifact and slash-command surfaces for Lightpanda.
+//! Replay-artifact surface for Lightpanda.
 //!
 //! Sits above `browser/` (alongside `agent/` and `mcp/`):
 //!   - `zigscript` is the Zig-syntax replay artifact LLMs save via
-//!     `saveScript` and `lp run` later executes.
-//!   - `Command` + `Schema` parse the REPL's slash-command syntax
-//!     (`/click selector='#x'`) for users driving the agent by hand.
+//!     `saveScript` and `lp run` (or the agent REPL) later executes.
+//!   - `Schema` holds the per-tool comptime metadata (required fields,
+//!     hint slots, JSON schema) consumed by `zigscript`'s positional-arg
+//!     coercion, by the agent REPL's completion/hint plumbing, and by
+//!     the LLM tool-surface projection.
 //!   - `isPathSafe` is the shared path validator used by `saveScript`.
 //!   - `driver_guidance` is the system-prompt fragment shared by the
 //!     standalone agent and the MCP `initialize` instructions field.
 
 const std = @import("std");
 
-pub const Command = @import("script/command.zig").Command;
 pub const Schema = @import("script/Schema.zig");
 pub const zigscript = @import("script/zigscript.zig");
 
@@ -169,7 +170,7 @@ pub fn isPathSafe(path: []const u8) bool {
 }
 
 test {
-    _ = Command;
+    _ = Schema;
     _ = zigscript;
 }
 

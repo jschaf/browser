@@ -20,9 +20,7 @@ const std = @import("std");
 const lp = @import("lightpanda");
 const browser_tools = lp.tools;
 const Config = lp.Config;
-const Command = lp.script.Command;
 const Schema = lp.script.Schema;
-const SlashCommand = @import("SlashCommand.zig");
 const Spinner = @import("Spinner.zig");
 const c = @cImport({
     @cInclude("isocline.h");
@@ -30,13 +28,19 @@ const c = @cImport({
 
 const Terminal = @This();
 
-const style_slash = "ps-slash";
+const style_keyword = "ps-keyword";
 const style_string = "ps-string";
 const style_var = "ps-var";
 const style_url = "ps-url";
-const style_key = "ps-key";
+const style_callable = "ps-callable";
 const style_num = "ps-num";
 const style_err = "ps-err";
+
+/// Builtins exposed by the REPL host (zigscript.Vm doesn't see them as
+/// host functions until the ReplHost intercepts them). Kept here so the
+/// completer/hinter/highlighter can recognise them as known callables
+/// alongside the browser-tool enum.
+const repl_builtins = [_][]const u8{ "fmt", "quit", "help", "verbosity" };
 
 pub const ansi = struct {
     pub const reset = "\x1b[0m";
@@ -65,20 +69,18 @@ repl_arena: ?std.heap.ArenaAllocator,
 stderr_is_tty: bool,
 spinner: Spinner,
 
-// Flat name list for the "match any slash command" search/completion paths.
-const all_slash_names: [browser_tools.names.len + SlashCommand.meta_commands.len + Command.llm_tags.len][]const u8 = blk: {
-    var arr: [browser_tools.names.len + SlashCommand.meta_commands.len + Command.llm_tags.len][]const u8 = undefined;
+/// Flat name list of every known top-level callable (browser tools +
+/// REPL builtins). Used by the completer for identifier completion and
+/// by the highlighter to colour `<name>(` calls.
+const all_callable_names: [browser_tools.names.len + repl_builtins.len][]const u8 = blk: {
+    var arr: [browser_tools.names.len + repl_builtins.len][]const u8 = undefined;
     var idx: usize = 0;
     for (browser_tools.names) |n| {
         arr[idx] = n;
         idx += 1;
     }
-    for (Command.llm_tags) |tag| {
-        arr[idx] = @tagName(tag);
-        idx += 1;
-    }
-    for (SlashCommand.meta_commands) |m| {
-        arr[idx] = m.name;
+    for (repl_builtins) |n| {
+        arr[idx] = n;
         idx += 1;
     }
     break :blk arr;
@@ -104,11 +106,11 @@ pub fn init(allocator: std.mem.Allocator, history_path: ?[:0]const u8, verbosity
         _ = c.ic_set_hint_delay(0);
         _ = c.ic_enable_brace_insertion(true);
         // `ps-*` namespace avoids colliding with isocline's built-in `ic-*` styles.
-        c.ic_style_def(style_slash, "ansi-teal bold");
+        c.ic_style_def(style_keyword, "ansi-teal bold");
         c.ic_style_def(style_string, "ansi-green");
         c.ic_style_def(style_var, "ansi-yellow bold");
         c.ic_style_def(style_url, "ansi-blue underline");
-        c.ic_style_def(style_key, "ansi-blue");
+        c.ic_style_def(style_callable, "ansi-blue");
         c.ic_style_def(style_num, "ansi-magenta");
         c.ic_style_def(style_err, "ansi-red");
         c.ic_set_default_highlighter(&highlighterCallback, null);
@@ -185,6 +187,240 @@ fn formatBulletLine(arena: std.mem.Allocator, name: []const u8, args: []const u8
 
 const completion_buf_len = 512;
 
+/// File-scope so the hint buffer outlives the callback's stack frame.
+/// Isocline's `sbuf_replace` copies the returned string into its own
+/// stringbuf, so it's safe to overwrite this on the next invocation.
+/// Single-threaded — isocline's edit loop runs on the main thread.
+var hint_buf: [completion_buf_len:0]u8 = undefined;
+
+fn isKnownCallable(name: []const u8) bool {
+    for (all_callable_names) |n| {
+        if (std.mem.eql(u8, n, name)) return true;
+    }
+    return false;
+}
+
+fn callableHasPrefix(name: []const u8) bool {
+    for (all_callable_names) |n| {
+        if (std.ascii.startsWithIgnoreCase(n, name)) return true;
+    }
+    return false;
+}
+
+// --- Highlighter ----------------------------------------------------------
+
+/// Walk the Zig tokenizer over the buffer and emit isocline highlight
+/// ranges per token. Identifiers are deferred one step so `<name>(` can
+/// be recognised and styled as a callable.
+fn highlighterCallback(henv: ?*c.ic_highlight_env_t, input: [*c]const u8, _: ?*anyopaque) callconv(.c) void {
+    const text_z: [*:0]const u8 = @ptrCast(input);
+    const text = std.mem.sliceTo(text_z, 0);
+    if (text.len == 0) return;
+
+    // `#` REPL directive line: colour the whole thing as a prompt-to-LLM
+    // marker (yellow-bold matches `$LP_*` — "this text is routed away").
+    if (text[0] == '#') {
+        c.ic_highlight(henv, 0, @intCast(text.len), style_var.ptr);
+        return;
+    }
+
+    var tokenizer = std.zig.Tokenizer.init(text_z[0..text.len :0]);
+    var pending_ident: ?std.zig.Token = null;
+
+    while (true) {
+        const tok = tokenizer.next();
+        if (tok.tag == .eof) break;
+
+        const start: c_long = @intCast(tok.loc.start);
+        const len: c_long = @intCast(tok.loc.end - tok.loc.start);
+
+        // Resolve any pending identifier before classifying the current
+        // token — `name(` triggers the callable highlight.
+        if (pending_ident) |id| {
+            const id_text = text[id.loc.start..id.loc.end];
+            const id_len: c_long = @intCast(id.loc.end - id.loc.start);
+            if (tok.tag == .l_paren and isKnownCallable(id_text)) {
+                c.ic_highlight(henv, @intCast(id.loc.start), id_len, style_callable.ptr);
+            }
+            pending_ident = null;
+        }
+
+        const tag_name = @tagName(tok.tag);
+        if (tok.tag == .invalid or tok.tag == .invalid_periodasterisks) {
+            c.ic_highlight(henv, start, len, style_err.ptr);
+        } else if (tok.tag == .string_literal or tok.tag == .multiline_string_literal_line or tok.tag == .char_literal) {
+            c.ic_highlight(henv, start, len, style_string.ptr);
+            highlightDollarVarsInRange(henv, text, tok.loc.start, tok.loc.end);
+        } else if (tok.tag == .number_literal) {
+            c.ic_highlight(henv, start, len, style_num.ptr);
+        } else if (tok.tag == .builtin) {
+            // `@import`, `@as`, … — not in zigscript today but lex cleanly.
+            c.ic_highlight(henv, start, len, style_callable.ptr);
+        } else if (std.mem.startsWith(u8, tag_name, "keyword_")) {
+            c.ic_highlight(henv, start, len, style_keyword.ptr);
+        } else if (tok.tag == .identifier) {
+            pending_ident = tok;
+        }
+    }
+}
+
+fn highlightDollarVarsInRange(henv: ?*c.ic_highlight_env_t, text: []const u8, start: usize, end: usize) void {
+    var i = start;
+    while (i < end) {
+        if (text[i] != '$') {
+            i += 1;
+            continue;
+        }
+        const tok_start = i;
+        i += 1;
+        while (i < end and (std.ascii.isAlphanumeric(text[i]) or text[i] == '_')) i += 1;
+        if (i > tok_start + 1) {
+            c.ic_highlight(henv, @intCast(tok_start), @intCast(i - tok_start), style_var.ptr);
+        }
+    }
+}
+
+// --- Cursor-context detection for completer + hinter ----------------------
+
+const CursorContext = union(enum) {
+    /// Cursor at top-level expression position, possibly mid-identifier.
+    /// `partial` is the identifier prefix the user has typed (empty if
+    /// nothing in progress).
+    identifier: []const u8,
+    /// Cursor inside a string literal that contains `$LP_…` (or `$`)
+    /// before the cursor. `partial` is the chars after the last `$`.
+    env_var: []const u8,
+    /// Cursor right after `<toolname>(` with no args yet, OR after a `,`
+    /// inside the call's arg list. Useful for parameter hints.
+    call_args: struct { name: []const u8, body: []const u8 },
+    /// Anything else — no completion or hint.
+    none,
+};
+
+fn classifyCursor(text: []const u8) CursorContext {
+    if (text.len == 0) return .none;
+
+    // Quick check for `$LP_…` in a trailing string: scan back for `$`
+    // and ensure everything between it and EOL is identifier-y AND that
+    // an unclosed `"` precedes the `$`.
+    if (std.mem.lastIndexOfScalar(u8, text, '$')) |dollar| {
+        const partial = text[dollar + 1 ..];
+        var ident_only = true;
+        for (partial) |ch| {
+            if (!std.ascii.isAlphanumeric(ch) and ch != '_') {
+                ident_only = false;
+                break;
+            }
+        }
+        if (ident_only and dollar > 0 and hasUnclosedString(text[0..dollar])) {
+            return .{ .env_var = partial };
+        }
+    }
+
+    // Trailing identifier (possibly empty if cursor sits right after a
+    // non-identifier character).
+    var ident_start: usize = text.len;
+    while (ident_start > 0) {
+        const ch = text[ident_start - 1];
+        if (std.ascii.isAlphanumeric(ch) or ch == '_') {
+            ident_start -= 1;
+        } else break;
+    }
+    const partial = text[ident_start..];
+    // If the partial isn't a leading-letter/underscore identifier, treat
+    // as no-context (don't offer completions mid-string, etc.).
+    if (partial.len > 0 and !std.ascii.isAlphabetic(partial[0]) and partial[0] != '_') {
+        return .none;
+    }
+
+    // Walk backward over leading whitespace before `ident_start` to find
+    // what precedes the identifier. If it's `(` or `,` and the preceding
+    // non-trivia token is `<callable_name>(`, we're in a call-args slot.
+    if (callContextBefore(text, ident_start)) |ctx| {
+        return .{ .call_args = .{ .name = ctx.name, .body = ctx.body } };
+    }
+
+    return .{ .identifier = partial };
+}
+
+/// True iff `text` contains an unclosed `"…` or `'…` string literal
+/// (cursor is inside it). Cheap state machine; ignores Zig's `\\` raw
+/// strings since they're line-oriented and not relevant for cursor-context.
+fn hasUnclosedString(text: []const u8) bool {
+    var i: usize = 0;
+    var open: ?u8 = null;
+    while (i < text.len) : (i += 1) {
+        const ch = text[i];
+        if (open) |q| {
+            if (ch == '\\' and i + 1 < text.len) {
+                i += 1;
+                continue;
+            }
+            if (ch == q) open = null;
+        } else if (ch == '"' or ch == '\'') {
+            open = ch;
+        }
+    }
+    return open != null;
+}
+
+const CallContext = struct {
+    name: []const u8,
+    /// Substring of `text` from just after `(` up to the cursor.
+    body: []const u8,
+};
+
+/// If the cursor (at `cursor_offset`) sits inside an open paren whose
+/// preceding token is a known callable identifier, return that context.
+/// Currently looks one level deep — nested `inner(outer(<cursor>)` isn't
+/// handled (rare in REPL one-liners).
+fn callContextBefore(text: []const u8, cursor_offset: usize) ?CallContext {
+    // Scan back from cursor for the innermost unmatched `(`.
+    var depth: i32 = 0;
+    var i = cursor_offset;
+    var open_paren: ?usize = null;
+    var in_string: ?u8 = null;
+    while (i > 0) {
+        i -= 1;
+        const ch = text[i];
+        if (in_string) |q| {
+            if (ch == q) in_string = null;
+            continue;
+        }
+        if (ch == '"' or ch == '\'') {
+            in_string = ch;
+            continue;
+        }
+        if (ch == ')') depth += 1;
+        if (ch == '(') {
+            if (depth == 0) {
+                open_paren = i;
+                break;
+            }
+            depth -= 1;
+        }
+    }
+    const lp_idx = open_paren orelse return null;
+
+    // Walk back over the identifier that names the call.
+    var name_end = lp_idx;
+    while (name_end > 0 and std.ascii.isWhitespace(text[name_end - 1])) name_end -= 1;
+    var name_start = name_end;
+    while (name_start > 0) {
+        const ch = text[name_start - 1];
+        if (std.ascii.isAlphanumeric(ch) or ch == '_') {
+            name_start -= 1;
+        } else break;
+    }
+    if (name_start == name_end) return null;
+    const name = text[name_start..name_end];
+    if (!isKnownCallable(name)) return null;
+
+    return .{ .name = name, .body = text[lp_idx + 1 .. cursor_offset] };
+}
+
+// --- Completer ------------------------------------------------------------
+
 fn addPrefixedCompletion(
     cenv: ?*c.ic_completion_env_t,
     buf: *[completion_buf_len:0]u8,
@@ -199,414 +435,99 @@ fn addPrefixedCompletion(
     _ = c.ic_add_completion_prim(cenv, text.ptr, null, null, @intCast(input.len), 0);
 }
 
-// Cap on tokens we read out of the body. Real schemas and CLI inputs have far
-// fewer fields than this; extra tokens are ignored.
-const max_tokens = 32;
-
-const BodyAnalysis = struct {
-    used: [max_tokens][]const u8 = undefined,
-    used_len: usize = 0,
-    // Trailing in-progress token when the user is typing a key prefix (no `=`
-    // yet, not a positional binding). Null when the body is empty, ends with
-    // whitespace, or the trailing token is fully committed.
-    partial_key: ?[]const u8 = null,
-
-    fn markUsed(self: *BodyAnalysis, name: []const u8) void {
-        if (self.used_len >= self.used.len) return;
-        self.used[self.used_len] = name;
-        self.used_len += 1;
-    }
-
-    fn isUsed(self: *const BodyAnalysis, name: []const u8) bool {
-        for (self.used[0..self.used_len]) |u| {
-            if (std.mem.eql(u8, u, name)) return true;
-        }
-        return false;
-    }
-};
-
-fn analyzeBody(schema: *const Schema, body: []const u8, ends_ws: bool) BodyAnalysis {
-    var a: BodyAnalysis = .{};
-
-    var tokens: [max_tokens][]const u8 = undefined;
-    var n: usize = 0;
-    var it = std.mem.tokenizeAny(u8, body, &std.ascii.whitespace);
-    while (it.next()) |tok| {
-        if (n >= tokens.len) break;
-        tokens[n] = tok;
-        n += 1;
-    }
-    if (n == 0) return a;
-
-    const last = n - 1;
-    for (tokens[0..n], 0..) |tok, i| {
-        if (std.mem.indexOfScalar(u8, tok, '=')) |eq| {
-            a.markUsed(tok[0..eq]);
-            continue;
-        }
-        // Single-required schemas accept the first arg positionally
-        // (`/goto https://example.com`); the schema's only required field
-        // is implicitly bound.
-        if (i == 0 and schema.required.len == 1) {
-            a.markUsed(schema.required[0]);
-            continue;
-        }
-        if (i == last and !ends_ws) a.partial_key = tok;
-    }
-    return a;
-}
-
-const help_arg_prefix = "/help ";
-
-fn parseHelpArgPrefix(input: []const u8) ?[]const u8 {
-    if (!std.ascii.startsWithIgnoreCase(input, help_arg_prefix)) return null;
-    const arg = std.mem.trimLeft(u8, input[help_arg_prefix.len..], " ");
-    if (std.mem.indexOfScalar(u8, arg, ' ') != null) return null;
-    return arg;
-}
-
-fn addPartialKeyCompletions(
-    cenv: ?*c.ic_completion_env_t,
-    input: []const u8,
-    body: []const u8,
-    schema: *const Schema,
-    buf: *[completion_buf_len:0]u8,
-) void {
-    std.debug.assert(input.len > 0);
-    const ends_ws = input[input.len - 1] == ' ';
-    const a = analyzeBody(schema, body, ends_ws);
-    // Without a partial AND without trailing whitespace, the user is mid-typing
-    // a positional value or some other non-completable state — bail.
-    if (a.partial_key == null and !ends_ws) return;
-
-    const partial = a.partial_key orelse "";
-    const prefix = input[0 .. input.len - partial.len];
-    for (schema.hints) |slot| {
-        if (a.isUsed(slot.name)) continue;
-        addPrefixedCompletion(cenv, buf, input, prefix, slot.name, "=", partial);
-    }
-}
-
-fn addMetaValueCompletions(
-    cenv: ?*c.ic_completion_env_t,
-    input: []const u8,
-    body: []const u8,
-    meta: *const SlashCommand.MetaCommand,
-    buf: *[completion_buf_len:0]u8,
-) void {
-    if (meta.values.len == 0) return;
-    // Past the first positional arg — don't offer value completions anymore.
-    if (std.mem.indexOfAny(u8, body, &std.ascii.whitespace) != null) return;
-    const partial = body;
-    const prefix = input[0 .. input.len - partial.len];
-    for (meta.values) |v| {
-        addPrefixedCompletion(cenv, buf, input, prefix, v, "", partial);
-    }
-}
-
-// Completes `$LP_*` against the live process environment.
 fn addEnvVarCompletions(
     cenv: ?*c.ic_completion_env_t,
     buf: *[completion_buf_len:0]u8,
     input: []const u8,
+    partial: []const u8,
 ) void {
-    const dollar = std.mem.lastIndexOfScalar(u8, input, '$') orelse return;
-    const partial = input[dollar + 1 ..];
-    for (partial) |ch| {
-        if (!std.ascii.isAlphanumeric(ch) and ch != '_') return;
-    }
-
     var name_buf: [2048]u8 = undefined;
     var fba: std.heap.FixedBufferAllocator = .init(&name_buf);
     const names = browser_tools.lpEnvNames(fba.allocator()) catch return;
     if (names.len == 0) return;
-
-    const head = input[0 .. dollar + 1];
+    const head = input[0 .. input.len - partial.len];
     for (names) |name| addPrefixedCompletion(cenv, buf, input, head, name, "", partial);
 }
 
 fn completionCallback(cenv: ?*c.ic_completion_env_t, prefix: [*c]const u8) callconv(.c) void {
     const input = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(prefix)), 0);
+    if (input.len == 0) return;
 
     var buf: [completion_buf_len:0]u8 = undefined;
-
-    // `/help <name>`: arg is a tool name, not a value — skip env-var fallthrough.
-    if (parseHelpArgPrefix(input)) |partial| {
-        for (all_slash_names) |name| addPrefixedCompletion(cenv, &buf, input, help_arg_prefix, name, "", partial);
-        return;
-    }
-
-    if (input.len == 0) return;
-    const has_space = std.mem.indexOfScalar(u8, input, ' ') != null;
-    const inside_block = Schema.hasUnclosedTripleQuote(input);
-
-    if (input[0] == '/') {
-        if (has_space) {
-            if (!inside_block) if (Schema.parseSlashCommand(input)) |parts| {
-                if (Schema.findByName(parts.name)) |schema| {
-                    addPartialKeyCompletions(cenv, input, parts.rest, schema, &buf);
-                } else if (SlashCommand.findMeta(parts.name)) |meta| {
-                    addMetaValueCompletions(cenv, input, parts.rest, meta, &buf);
-                }
-            };
-            // Fall through so `value=$LP_` picks up env completions.
-        } else {
-            const partial = input[1..];
-            // Trailing space on commands with params hands off to the hinter,
-            // which renders the full ` <url> [timeout=…]` template uniformly
-            // whether the user typed the name or Tab-completed it.
-            for (all_slash_names) |name| {
-                const suffix: []const u8 = if (slashHasParams(name)) " " else "";
-                addPrefixedCompletion(cenv, &buf, input, "/", name, suffix, partial);
+    const ctx = classifyCursor(input);
+    switch (ctx) {
+        .none, .call_args => return,
+        .env_var => |partial| addEnvVarCompletions(cenv, &buf, input, partial),
+        .identifier => |partial| {
+            // Empty partial after non-identifier punctuation isn't useful;
+            // tab-completing nothing would dump every name. Require at
+            // least one typed character (or trailing whitespace, which
+            // resolves as zero-length partial too — keep it bailed).
+            if (partial.len == 0) return;
+            const head = input[0 .. input.len - partial.len];
+            for (all_callable_names) |name| {
+                addPrefixedCompletion(cenv, &buf, input, head, name, "(", partial);
             }
-            return;
-        }
+        },
     }
-
-    addEnvVarCompletions(cenv, &buf, input);
 }
 
-// File-scope so the buffer outlives the callback's stack frame. Isocline's
-// `sbuf_replace` copies the returned string into its own stringbuf, so it's
-// safe to overwrite this on the next invocation. Single-threaded — isocline's
-// edit loop runs on the main thread, and we have one Terminal instance.
-var hint_buf: [completion_buf_len:0]u8 = undefined;
+// --- Hinter ---------------------------------------------------------------
 
 fn hintsCallback(input_c: [*c]const u8, arg: ?*anyopaque) callconv(.c) [*c]const u8 {
     _ = arg;
     const input = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(input_c)), 0);
     if (input.len == 0) return null;
 
-    // `/help <partial>`: leave the inline hint to the completion-derived path.
-    if (parseHelpArgPrefix(input)) |_| return null;
-
-    // Inside an open `'''…'''` body the buffer is script text, not kv args.
-    if (Schema.hasUnclosedTripleQuote(input)) return null;
-
-    if (Schema.parseSlashCommand(input)) |parts| {
-        const ends_ws = input[input.len - 1] == ' ';
-        if (Schema.findByName(parts.name)) |schema| {
-            return renderSchemaHint(schema, parts.rest, ends_ws);
-        }
-        if (SlashCommand.findMeta(parts.name)) |meta| {
-            return renderMetaHint(meta, parts.rest, ends_ws);
-        }
-        return null;
+    const ctx = classifyCursor(input);
+    switch (ctx) {
+        .none, .env_var => return null,
+        .identifier => |partial| {
+            if (partial.len == 0) return null;
+            // Mid-typing a callable name — render the tail of the first
+            // matching tool/builtin.
+            for (all_callable_names) |name| {
+                if (!std.ascii.startsWithIgnoreCase(name, partial)) continue;
+                if (name.len == partial.len) return null;
+                const text = std.fmt.bufPrintZ(&hint_buf, "{s}", .{name[partial.len..]}) catch return null;
+                return text.ptr;
+            }
+            return null;
+        },
+        .call_args => |cc| {
+            // Cursor inside `<name>(…<cursor>`. If the body is empty,
+            // render the full signature; otherwise leave hinting to the
+            // user's own typing (we don't yet decompose struct-literal
+            // field position).
+            const trimmed = std.mem.trim(u8, cc.body, &std.ascii.whitespace);
+            if (trimmed.len != 0) return null;
+            const schema = Schema.findByName(cc.name) orelse return null;
+            return writeHints("", schema.hints) catch return null;
+        },
     }
-
-    // Non-slash lines are natural-language prompts to the LLM (REPL only).
-    // No syntactic hint to render — the LLM sees the line verbatim.
-    return null;
 }
 
-/// Join `fragments` into `hint_buf` with single-space separators, prefixed by
-/// `lead` (typically `""` or `" "`). Null-terminates and returns the isocline
-/// C pointer, or null when there's nothing to render or the buffer would
-/// overflow.
-fn writeHints(lead: []const u8, fragments: []const []const u8) [*c]const u8 {
-    if (fragments.len == 0) return null;
+/// Join `fragments` into `hint_buf` with single-space separators. Returns
+/// a `[*c]const u8` pointer suitable for the isocline hint callback, or
+/// null when there's nothing useful to render.
+fn writeHints(lead: []const u8, slots: []const Schema.HintSlot) error{Overflow}![*c]const u8 {
+    if (slots.len == 0) return null;
     const cap = hint_buf.len - 1;
-    if (lead.len > cap) return null;
+    if (lead.len > cap) return error.Overflow;
     @memcpy(hint_buf[0..lead.len], lead);
     var pos: usize = lead.len;
-    for (fragments, 0..) |frag, i| {
+    for (slots, 0..) |slot, i| {
         if (i > 0) {
-            if (pos + 1 > cap) return null;
+            if (pos + 1 > cap) return error.Overflow;
             hint_buf[pos] = ' ';
             pos += 1;
         }
-        if (pos + frag.len > cap) return null;
-        @memcpy(hint_buf[pos..][0..frag.len], frag);
-        pos += frag.len;
+        if (pos + slot.fragment.len > cap) return error.Overflow;
+        @memcpy(hint_buf[pos..][0..slot.fragment.len], slot.fragment);
+        pos += slot.fragment.len;
     }
     hint_buf[pos] = 0;
     return @ptrCast(&hint_buf);
-}
-
-// Renders a meta command's value hint, e.g. `<low|medium|high>` for
-// `/verbosity`. While the user is mid-typing a value, shows the matching
-// value's suffix.
-fn renderMetaHint(meta: *const SlashCommand.MetaCommand, body: []const u8, ends_ws: bool) [*c]const u8 {
-    if (meta.hint.len == 0) return null;
-    if (body.len == 0) {
-        var frags: [1][]const u8 = .{meta.hint};
-        return writeHints(if (ends_ws) "" else " ", &frags);
-    }
-    // Value already committed (trailing space past it) or past the first arg.
-    if (ends_ws) return null;
-    for (meta.values) |v| {
-        if (!std.ascii.startsWithIgnoreCase(v, body)) continue;
-        const text = std.fmt.bufPrintZ(&hint_buf, "{s}", .{v[body.len..]}) catch return null;
-        return text.ptr;
-    }
-    return null;
-}
-
-// Renders `<required>` and `[optional=…]` for each unused field, or
-// `<keyname>=…` when the user is typing a key prefix.
-fn renderSchemaHint(schema: *const Schema, body: []const u8, ends_ws: bool) [*c]const u8 {
-    const a = analyzeBody(schema, body, ends_ws);
-
-    if (a.partial_key) |pk| {
-        for (schema.hints) |slot| {
-            if (a.isUsed(slot.name)) continue;
-            if (!std.ascii.startsWithIgnoreCase(slot.name, pk)) continue;
-            const text = std.fmt.bufPrintZ(&hint_buf, "{s}=…", .{slot.name[pk.len..]}) catch return null;
-            return text.ptr;
-        }
-        return null;
-    }
-
-    var frags: [Schema.max_hint_slots][]const u8 = undefined;
-    var n: usize = 0;
-    for (schema.hints) |slot| {
-        if (a.isUsed(slot.name)) continue;
-        frags[n] = slot.fragment;
-        n += 1;
-    }
-    return writeHints(if (ends_ws) "" else " ", frags[0..n]);
-}
-
-// Advances `i` past whitespace; returns true if more text remains.
-fn skipWs(text: []const u8, i: *usize) bool {
-    while (i.* < text.len and std.ascii.isWhitespace(text[i.*])) i.* += 1;
-    return i.* < text.len;
-}
-
-// Byte offsets to ic_highlight are not UTF-8 code points; safe because we
-// only tokenize on ASCII boundaries (whitespace, quotes, `=`, `$`).
-fn highlighterCallback(henv: ?*c.ic_highlight_env_t, input: [*c]const u8, _: ?*anyopaque) callconv(.c) void {
-    const text = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(input)), 0);
-    var i: usize = 0;
-    if (!skipWs(text, &i)) return;
-
-    const cmd_start = i;
-    while (i < text.len and !std.ascii.isWhitespace(text[i])) i += 1;
-    const cmd = text[cmd_start..i];
-    // Commit to red once the user has moved past the token, OR as soon as the
-    // prefix cannot complete to any known name.
-    const closed = i < text.len;
-    if (cmd.len > 0 and cmd[0] == '/') {
-        c.ic_highlight(henv, @intCast(cmd_start), 1, style_slash.ptr);
-        if (cmd.len > 1) {
-            const name = cmd[1..];
-            const style: ?[*:0]const u8 = if (isKnownSlashName(name))
-                style_slash
-            else if (closed or !slashHasPrefix(name))
-                style_err
-            else
-                null;
-            if (style) |s| c.ic_highlight(henv, @intCast(cmd_start + 1), @intCast(cmd.len - 1), s);
-        }
-        highlightSlashArgs(henv, text, i);
-    } else {
-        // A bare token whose first word matches a tool name suggests the user
-        // forgot the leading `/`. Flag it in error red.
-        if (closed and isKnownSlashName(cmd)) {
-            c.ic_highlight(henv, @intCast(cmd_start), @intCast(cmd.len), style_err.ptr);
-        }
-        // Natural-language prompts still benefit from `$LP_*` highlighting on
-        // any embedded env-var references.
-        highlightDollarVars(henv, text, i);
-    }
-}
-
-fn isKnownSlashName(name: []const u8) bool {
-    for (all_slash_names) |n| {
-        if (std.ascii.eqlIgnoreCase(n, name)) return true;
-    }
-    return false;
-}
-
-fn slashHasPrefix(name: []const u8) bool {
-    for (all_slash_names) |n| {
-        if (std.ascii.startsWithIgnoreCase(n, name)) return true;
-    }
-    return false;
-}
-
-fn slashHasParams(name: []const u8) bool {
-    if (Schema.findByName(name)) |s| return s.hints.len > 0;
-    if (SlashCommand.findMeta(name)) |m| return m.hint.len > 0;
-    return false;
-}
-
-fn highlightBareToken(henv: ?*c.ic_highlight_env_t, text: []const u8, start: usize, end: usize) void {
-    if (start >= end) return;
-    const tok = text[start..end];
-    if (tok[0] == '$') {
-        c.ic_highlight(henv, @intCast(start), @intCast(end - start), style_var.ptr);
-        return;
-    }
-    if (lp.URL.isCompleteHTTPUrl(tok)) {
-        c.ic_highlight(henv, @intCast(start), @intCast(end - start), style_url.ptr);
-        return;
-    }
-    if (std.fmt.parseFloat(f64, tok)) |_| {
-        c.ic_highlight(henv, @intCast(start), @intCast(end - start), style_num.ptr);
-    } else |_| {}
-}
-
-// Returns the index just past the matching closing quote, or `text.len` if
-// unterminated. Does not handle backslash escapes (matches Schema.tokenize).
-fn scanQuoted(text: []const u8, start: usize) usize {
-    if (start >= text.len) return start;
-    const ch = text[start];
-    const is_triple = start + 2 < text.len and text[start + 1] == ch and text[start + 2] == ch;
-    if (is_triple) {
-        const triple_delim = text[start .. start + 3];
-        const close = std.mem.indexOfPos(u8, text, start + 3, triple_delim) orelse return text.len;
-        return close + 3;
-    }
-    const close = std.mem.indexOfScalarPos(u8, text, start + 1, ch) orelse return text.len;
-    return close + 1;
-}
-
-/// Highlight `$LP_*` tokens embedded in natural-language input. Used for the
-/// non-slash REPL line path where the rest is freeform prose to the LLM.
-fn highlightDollarVars(henv: ?*c.ic_highlight_env_t, text: []const u8, start: usize) void {
-    var i = start;
-    while (i < text.len) {
-        if (text[i] != '$') {
-            i += 1;
-            continue;
-        }
-        const tok_start = i;
-        i += 1;
-        while (i < text.len and (std.ascii.isAlphanumeric(text[i]) or text[i] == '_')) i += 1;
-        if (i > tok_start + 1) {
-            c.ic_highlight(henv, @intCast(tok_start), @intCast(i - tok_start), style_var.ptr);
-        }
-        // Don't post-step — the inner loop already landed on the char
-        // after the identifier (or end-of-text). Auto-advancing would
-        // skip an adjacent `$LP_*`.
-    }
-}
-
-fn highlightSlashArgs(henv: ?*c.ic_highlight_env_t, text: []const u8, start: usize) void {
-    var i = start;
-    while (skipWs(text, &i)) {
-        const tok_start = i;
-        if (text[i] == '\'' or text[i] == '"') {
-            i = scanQuoted(text, i);
-            c.ic_highlight(henv, @intCast(tok_start), @intCast(i - tok_start), style_string.ptr);
-            continue;
-        }
-        while (i < text.len and !std.ascii.isWhitespace(text[i]) and text[i] != '=') i += 1;
-        const key_end = i;
-        if (i < text.len and text[i] == '=') {
-            c.ic_highlight(henv, @intCast(tok_start), @intCast(key_end - tok_start), style_key.ptr);
-            i += 1;
-            const val_start = i;
-            if (i < text.len and (text[i] == '\'' or text[i] == '"')) {
-                i = scanQuoted(text, i);
-                c.ic_highlight(henv, @intCast(val_start), @intCast(i - val_start), style_string.ptr);
-            } else {
-                while (i < text.len and !std.ascii.isWhitespace(text[i])) i += 1;
-                highlightBareToken(henv, text, val_start, i);
-            }
-        }
-    }
 }
 
 pub fn readLine(prompt: [*:0]const u8) ?[]const u8 {

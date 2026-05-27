@@ -26,14 +26,13 @@ const ProviderTool = zenai.provider.Tool;
 const log = lp.log;
 const Config = lp.Config;
 const script = lp.script;
-const Command = lp.script.Command;
 const Schema = lp.script.Schema;
 const Credentials = zenai.provider.Credentials;
 
 const App = @import("../App.zig");
 const CDPNode = @import("../cdp/Node.zig");
 const Terminal = @import("Terminal.zig");
-const SlashCommand = @import("SlashCommand.zig");
+const ReplHost = @import("ReplHost.zig");
 
 const Agent = @This();
 
@@ -77,30 +76,6 @@ const default_system_prompt = script.driver_guidance ++
     \\  and say which.
 ;
 
-const login_prompt =
-    \\Find the login form on the current page. Fill in the credentials using
-    \\$LP_* placeholders — the substitution happens inside the Lightpanda
-    \\subprocess so the secret never enters your context. Do NOT call getEnv
-    \\with a credential name (it would return the value).
-    \\
-    \\Call getEnv with NO `name` argument first to see which LP_* variables
-    \\are set (names only, values never included). Then pick:
-    \\- Site-prefixed form (LP_<SITE>_<FIELD>) when the list shows one for
-    \\  the current site — e.g. $LP_HN_USERNAME for news.ycombinator.com,
-    \\  $LP_GH_TOKEN for github.com.
-    \\- Otherwise fall back to the unprefixed $LP_USERNAME / $LP_PASSWORD
-    \\  (or $LP_EMAIL) form.
-    \\
-    \\Handle any cookie banners or popups first, then submit the form by
-    \\clicking its submit button or pressing Enter in a filled field — there
-    \\is no dedicated submit tool.
-;
-
-const accept_cookies_prompt =
-    \\Find and dismiss the cookie consent banner on the current page.
-    \\Look for "Accept", "Accept All", "I agree", or similar buttons and click them.
-;
-
 const synthesis_prompt =
     \\You have used your tool budget or cannot finish the exploration.
     \\Give your best final answer NOW based ONLY on what you actually observed
@@ -129,7 +104,6 @@ system_prompt: []const u8,
 one_shot_task: ?[]const u8,
 one_shot_attachments: ?[]const []const u8,
 cancel_requested: std.atomic.Value(bool) = .init(false),
-synthetic_tool_call_id: u32 = 0,
 
 pub fn init(allocator: std.mem.Allocator, app: *App, opts: Config.Agent) !*Agent {
     if (opts.no_llm and opts.provider != null) {
@@ -352,228 +326,119 @@ fn runTurn(self: *Agent, input: TurnInput) bool {
 }
 
 fn runRepl(self: *Agent) void {
-    self.terminal.printDimmed("Lightpanda Agent (type '/quit' to exit)", .{});
-    self.terminal.printDimmed("Tab completes/cycles through commands; the dim grey ghost shows the first match.", .{});
-    self.terminal.printDimmed("Shift-Tab (or Ctrl-J) inserts a newline — use it inside '''…''' or \"\"\"…\"\"\" blocks.", .{});
-    log.debug(.app, "tools loaded", .{ .count = globalTools().len });
+    // Persistent Vm + ReplHost for the REPL session. Env bindings carry
+    // forward across inputs (`const x = goto(...)` then `markdown(x)` on
+    // the next line works).
+    var repl_host: ReplHost = .{
+        .session = self.session,
+        .registry = &self.node_registry,
+        .terminal = &self.terminal,
+    };
+    var vm = script.zigscript.Vm.init(self.allocator, repl_host.asHost());
+    defer vm.deinit();
+
+    self.terminal.printDimmed("Lightpanda Agent — type Zig statements; Ctrl-D or quit() to exit.", .{});
+    self.terminal.printDimmed("Shift-Tab inserts a newline; partial inputs auto-continue. Tab completes; ghost text hints.", .{});
     if (self.ai_client) |ai_client| {
         self.terminal.printDimmed("Provider: {s}, Model: {s}", .{ @tagName(std.meta.activeTag(ai_client)), self.model });
+        self.terminal.printDimmed("Prefix a line with `#` to send it to the LLM (e.g. `# log in`).", .{});
     } else {
-        self.terminal.printDimmed("Basic REPL (--no-llm) — slash commands only.", .{});
-        self.terminal.printDimmed("Drop --no-llm and set an API key (ANTHROPIC_API_KEY, OPENAI_API_KEY, or GOOGLE_API_KEY) to enable natural-language, /login, and /acceptCookies.", .{});
+        self.terminal.printDimmed("Basic REPL (--no-llm) — zigscript only. Drop --no-llm to enable `#` LLM prompts.", .{});
     }
+    log.debug(.app, "tools loaded", .{ .count = globalTools().len });
+
+    // Accumulating buffer across submissions while parseStatus says
+    // `.incomplete` (open brace/paren/string). Cleared after a complete
+    // input runs or a real syntax error fires.
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(self.allocator);
 
     repl: while (true) {
-        const line = Terminal.readLine("") orelse break;
+        const prompt: [*:0]const u8 = if (buf.items.len == 0) "lp> " else "... ";
+        const line = Terminal.readLine(prompt) orelse break;
         defer Terminal.freeLine(line);
 
-        // Slash commands and idle Ctrl-C set the cancel flag without
-        // clearing V8's terminate state; drain both before the next turn.
+        // Idle Ctrl-C between turns sets the cancel flag without clearing
+        // V8's terminate state; drain both before the next eval.
         if (self.cancel_requested.swap(false, .acq_rel)) {
             self.browser.env.cancelTerminate();
         }
 
-        const trimmed = std.mem.trim(u8, line, &std.ascii.whitespace);
-        if (trimmed.len == 0) continue;
-
-        var arena: std.heap.ArenaAllocator = .init(self.allocator);
-        defer arena.deinit();
-        const aa = arena.allocator();
-
-        const slash_split: ?Schema.Split = Schema.parseSlashCommand(trimmed);
-        if (slash_split) |split| {
-            if (SlashCommand.findMeta(split.name)) |meta| {
-                if (self.handleMeta(aa, meta, split.rest)) break :repl;
+        // `#` prefix on a fresh buffer routes the rest as a natural-
+        // language prompt. Inside a buffered block `#` would just be a
+        // parse error, so this only triggers when buf is empty.
+        if (buf.items.len == 0) {
+            const trimmed = std.mem.trim(u8, line, &std.ascii.whitespace);
+            if (trimmed.len == 0) continue :repl;
+            if (std.mem.startsWith(u8, trimmed, "#")) {
+                if (self.ai_client == null) {
+                    self.terminal.printError("`#` requires an LLM. Drop --no-llm and set an API key.", .{});
+                    continue :repl;
+                }
+                const prose = std.mem.trim(u8, trimmed[1..], &std.ascii.whitespace);
+                if (prose.len == 0) continue :repl;
+                _ = self.runTurn(.{ .prompt = prose });
                 continue :repl;
             }
         }
 
-        var diag: Schema.Diag = .{};
-        const cmd = Command.parseDiag(aa, line, &diag) catch |err| switch (err) {
-            error.NotASlashCommand => {
-                if (self.ai_client == null) {
-                    self.terminal.printError("Basic REPL (--no-llm) accepts only slash commands. Try /help, or drop --no-llm and set an API key (ANTHROPIC_API_KEY, OPENAI_API_KEY, or GOOGLE_API_KEY) to enable natural-language prompts.", .{});
-                    continue :repl;
-                }
-                _ = self.runTurn(.{ .prompt = line });
-                continue :repl;
-            },
-            else => |e| {
-                const name = if (slash_split) |sp| sp.name else line;
-                self.printSlashParseError(e, name, &diag);
-                continue :repl;
-            },
+        buf.appendSlice(self.allocator, line) catch {
+            self.terminal.printError("repl: out of memory buffering input", .{});
+            buf.clearRetainingCapacity();
+            continue :repl;
+        };
+        buf.append(self.allocator, '\n') catch {
+            buf.clearRetainingCapacity();
+            continue :repl;
         };
 
-        if (cmd.needsLlm() and self.ai_client == null) {
-            self.terminal.printError("/{s} requires an LLM. Drop --no-llm and set an API key (ANTHROPIC_API_KEY, OPENAI_API_KEY, or GOOGLE_API_KEY).", .{@tagName(std.meta.activeTag(cmd))});
+        var err_writer: std.Io.Writer.Allocating = .init(self.allocator);
+        defer err_writer.deinit();
+        const outcome = script.zigscript.parseStatus(self.allocator, buf.items, &err_writer.writer) catch |err| {
+            self.terminal.printError("parse failed: {s}", .{@errorName(err)});
+            buf.clearRetainingCapacity();
             continue :repl;
-        }
+        };
 
-        switch (cmd) {
-            .comment => continue :repl,
-            .login, .acceptCookies => {
-                const label: []const u8 = if (cmd == .login) "/login" else "/acceptCookies";
-                const prompt = if (cmd == .login) login_prompt else accept_cookies_prompt;
-                _ = self.runTurn(.{ .prompt = prompt, .label = label });
+        switch (outcome) {
+            .incomplete => continue :repl,
+            .syntax_error => {
+                const msg = std.mem.trimRight(u8, err_writer.written(), "\n");
+                if (msg.len > 0) self.terminal.printError("{s}", .{msg});
+                buf.clearRetainingCapacity();
+                continue :repl;
             },
-            .tool_call => |tc| {
-                self.terminal.beginTool(tc.name(), slash_split.?.rest);
-                const result = self.runCommand(aa, cmd);
-                self.terminal.endTool();
-                self.printCommandResult(cmd, result);
-                self.recordSlashToolCall(trimmed, tc.name(), tc.args, result) catch |err| {
-                    self.terminal.printWarning("LLM conversation out of sync (/{s}: {s}); next prompt may not see this action", .{ tc.name(), @errorName(err) });
+            .ok => |parsed| {
+                var s = parsed;
+                defer s.deinit();
+                buf.clearRetainingCapacity();
+
+                const result = vm.run(&s) catch |err| {
+                    const reason = repl_host.last_error_text orelse @errorName(err);
+                    self.terminal.printError("{s}: {s}", .{ @errorName(err), reason });
+                    repl_host.last_error_text = null;
+                    if (repl_host.quit_requested) break :repl;
+                    continue :repl;
                 };
+                repl_host.last_error_text = null;
+
+                // Pretty-print the `return` value when the script
+                // produced one. Action-only inputs (e.g. `goto(...)`)
+                // return null — host calls have already shown their
+                // outcome through the terminal `●` lines.
+                if (result) |v| {
+                    var pretty: std.Io.Writer.Allocating = .init(self.allocator);
+                    defer pretty.deinit();
+                    std.json.Stringify.value(v, .{ .whitespace = .indent_2 }, &pretty.writer) catch {};
+                    self.terminal.printAssistant(pretty.written());
+                }
+
+                if (repl_host.quit_requested) break :repl;
             },
         }
     }
 
     self.terminal.printInfo("Goodbye!", .{});
-}
-
-/// Handle a meta slash command (/quit, /help, /verbosity) — REPL-only,
-/// not browser tool calls. Returns `true` if the user asked to quit.
-fn handleMeta(self: *Agent, arena: std.mem.Allocator, meta: *const SlashCommand.MetaCommand, rest: []const u8) bool {
-    switch (meta.tag) {
-        .quit => return true,
-        .help => self.printSlashHelp(arena, rest),
-        .verbosity => self.handleVerbosity(rest),
-    }
-    return false;
-}
-
-fn handleVerbosity(self: *Agent, rest: []const u8) void {
-    if (rest.len == 0) {
-        self.terminal.printInfo("verbosity: {s}", .{@tagName(self.terminal.verbosity)});
-        return;
-    }
-    const level = std.meta.stringToEnum(Config.AgentVerbosity, rest) orelse {
-        self.terminal.printError("usage: /verbosity <low|medium|high> (got {s})", .{rest});
-        return;
-    };
-    self.terminal.verbosity = level;
-    self.terminal.printInfo("verbosity: {s}", .{@tagName(level)});
-}
-
-fn helpLessThan(_: void, a: SlashCommand.Help, b: SlashCommand.Help) bool {
-    return std.mem.lessThan(u8, a.name, b.name);
-}
-
-fn printHelpSection(term: *Terminal, header: []const u8, rows: []SlashCommand.Help) void {
-    if (rows.len == 0) return;
-    std.sort.pdq(SlashCommand.Help, rows, {}, helpLessThan);
-    term.printInfo("{s}{s}{s}", .{ Terminal.ansi.bold, header, Terminal.ansi.reset });
-    for (rows) |r| term.printInfo("  {s}{s}/{s}{s} — {s}", .{
-        Terminal.ansi.bold, Terminal.ansi.cyan, r.name, Terminal.ansi.reset, r.description,
-    });
-}
-
-fn printSlashHelp(self: *Agent, arena: std.mem.Allocator, target: []const u8) void {
-    if (target.len == 0) {
-        const all = Schema.all();
-        const browser = arena.alloc(SlashCommand.Help, all.len) catch return;
-        for (all, browser) |*s, *e| e.* = .{ .name = s.tool_name, .description = firstSentence(s.description) };
-        printHelpSection(&self.terminal, "Browser commands:", browser);
-
-        if (self.ai_client != null) {
-            const llm = arena.alloc(SlashCommand.Help, SlashCommand.llm_commands.len) catch return;
-            @memcpy(llm, &SlashCommand.llm_commands);
-            printHelpSection(&self.terminal, "\nLLM commands:", llm);
-        }
-
-        const meta = arena.alloc(SlashCommand.Help, SlashCommand.meta_commands.len) catch return;
-        for (SlashCommand.meta_commands, meta) |m, *e| e.* = .{ .name = m.name, .description = m.description };
-        printHelpSection(&self.terminal, "\nMeta commands:", meta);
-        return;
-    }
-    const lookup = if (target[0] == '/') target[1..] else target;
-    if (SlashCommand.findMeta(lookup)) |meta| {
-        switch (meta.tag) {
-            .help => self.terminal.printInfo("/help [name] — show help for a slash command, or list all when [name] is omitted", .{}),
-            .quit => self.terminal.printInfo("/quit — exit the REPL", .{}),
-            .verbosity => self.terminal.printInfo(
-                "/verbosity <low|medium|high> — set REPL agent verbosity (currently: {s}). Bare /verbosity prints the level.",
-                .{@tagName(self.terminal.verbosity)},
-            ),
-        }
-        return;
-    }
-    const tool_schema = Schema.findByName(lookup) orelse {
-        self.terminal.printError("unknown tool: {s}", .{lookup});
-        return;
-    };
-    self.terminal.printInfo("/{s} — {s}", .{ tool_schema.tool_name, tool_schema.description });
-
-    var aw: std.Io.Writer.Allocating = .init(arena);
-    std.json.Stringify.value(tool_schema.parameters, .{ .whitespace = .indent_2 }, &aw.writer) catch return;
-    self.terminal.printInfo("schema:\n{s}", .{aw.written()});
-}
-
-fn printSlashParseError(self: *Agent, err: Schema.ParseError, name: []const u8, diag: ?*const Schema.Diag) void {
-    if (err == error.InvalidValue) {
-        if (diag) |d| if (d.bad_field.len > 0) {
-            self.terminal.printError("{s}: {s}: expected {s}, got '{s}'. Try /help {s}.", .{ name, d.bad_field, @tagName(d.expected_type), d.bad_value, name });
-            return;
-        };
-    }
-    const reason: []const u8 = switch (err) {
-        error.UnknownTool => "unknown tool",
-        error.MissingName => return self.terminal.printError("missing tool name. Try /help.", .{}),
-        error.MissingRequired => "missing required argument",
-        error.MalformedKv => "malformed key=value. Use key=value or {json}",
-        error.UnknownField => "unknown field (typo?)",
-        error.DuplicateField => "the same field was supplied twice (check for case-variants like Selector vs selector)",
-        error.PositionalNotAllowed => "positional only works for tools with one required field. Use key=value",
-        error.UnterminatedQuote => "unterminated quote",
-        error.UnsupportedEscape => "backslash escapes aren't supported in quoted values; use the other quote style or `'''…'''`",
-        error.InvalidValue => "invalid value (check argument type)",
-        error.OutOfMemory => return self.terminal.printError("out of memory", .{}),
-    };
-    self.terminal.printError("{s}: {s}. Try /help {s}.", .{ name, reason, name });
-}
-
-fn firstSentence(text: []const u8) []const u8 {
-    // Plain "." is too aggressive — descriptions reference "console.log",
-    // "JSON-LD, OpenGraph, etc.", and similar abbreviations.
-    var i: usize = 0;
-    while (std.mem.indexOfScalarPos(u8, text, i, '.')) |idx| : (i = idx + 1) {
-        if (idx + 1 == text.len or std.ascii.isWhitespace(text[idx + 1])) return text[0..idx];
-    }
-    return text;
-}
-
-/// Caller contract: `cmd` must be `.tool_call` — `.comment`, `.login`, and
-/// `.acceptCookies` are filtered upstream because they have no tool mapping.
-fn runCommand(self: *Agent, arena: std.mem.Allocator, cmd: Command) browser_tools.ToolResult {
-    const tc = switch (cmd) {
-        .tool_call => |t| t,
-        else => return .{ .text = "internal: command has no tool mapping", .is_error = true },
-    };
-    return browser_tools.call(arena, self.session, &self.node_registry, tc.name(), tc.args) catch |err| .{
-        .text = if (err == error.OutOfMemory)
-            "out of memory"
-        else
-            std.fmt.allocPrint(arena, "{s} failed: {s}", .{ tc.name(), @errorName(err) }) catch "tool failed",
-        .is_error = true,
-    };
-}
-
-/// Data output (/extract, /eval, /markdown, /tree, …) → plain stdout on
-/// success so a caller can pipe it. Everything else routes through
-/// `printToolOutcome`, which lays down the green ● / red ● dot shared
-/// with the LLM tool-call path. Callers only invoke this for `.tool_call`
-/// commands (the comment/login/acceptCookies branches take other paths).
-fn printCommandResult(self: *Agent, cmd: Command, result: browser_tools.ToolResult) void {
-    const tc = switch (cmd) {
-        .tool_call => |t| t,
-        else => return,
-    };
-    if (cmd.producesData() and !result.is_error) {
-        self.terminal.printAssistant(result.text);
-        return;
-    }
-    self.terminal.printToolOutcome(tc.name(), result.text, result.is_error);
 }
 
 fn ensureSystemPrompt(self: *Agent) !void {
@@ -583,62 +448,6 @@ fn ensureSystemPrompt(self: *Agent) !void {
             .content = self.system_prompt,
         });
     }
-}
-
-/// Mirror a user-typed slash command into `self.messages` as if the LLM
-/// had called the tool itself, so the next natural-language turn sees
-/// the same conversation shape either way.
-fn recordSlashToolCall(
-    self: *Agent,
-    user_input: []const u8,
-    tool_name: []const u8,
-    args: ?std.json.Value,
-    result: browser_tools.ToolResult,
-) !void {
-    if (self.ai_client == null) return;
-    try self.ensureSystemPrompt();
-
-    const ma = self.message_arena.allocator();
-    self.synthetic_tool_call_id += 1;
-
-    const user_content = try ma.dupe(u8, user_input);
-
-    const tool_calls = try ma.alloc(zenai.provider.ToolCall, 1);
-    tool_calls[0] = .{
-        .id = try std.fmt.allocPrint(ma, "lp-slash-{d}", .{self.synthetic_tool_call_id}),
-        .name = try ma.dupe(u8, tool_name),
-        .arguments = if (args) |v| try zenai.json.dupeValue(ma, v) else null,
-    };
-
-    // capToolOutput returns its input unchanged under the cap; dupe so
-    // content doesn't alias the caller's per-iteration arena.
-    const capped = capToolOutput(ma, result.text);
-    const content = if (capped.ptr == result.text.ptr) try ma.dupe(u8, capped) else capped;
-
-    const tool_results = try ma.alloc(zenai.provider.ToolResult, 1);
-    tool_results[0] = .{
-        .id = try ma.dupe(u8, tool_calls[0].id),
-        .name = try ma.dupe(u8, tool_calls[0].name),
-        .content = content,
-        .is_error = result.is_error,
-    };
-
-    const baseline = self.messages.items.len;
-    errdefer self.messages.shrinkRetainingCapacity(baseline);
-    // User turn before the assistant tool_call satisfies Gemini's rule
-    // that a function call must follow a user or function-response turn.
-    try self.messages.append(self.allocator, .{
-        .role = .user,
-        .content = user_content,
-    });
-    try self.messages.append(self.allocator, .{
-        .role = .assistant,
-        .tool_calls = tool_calls,
-    });
-    try self.messages.append(self.allocator, .{
-        .role = .tool,
-        .tool_results = tool_results,
-    });
 }
 
 const prune_high = 30;
