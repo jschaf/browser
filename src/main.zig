@@ -310,9 +310,9 @@ fn runScriptThread(app: *App, ft: *FetchTerminator, path: []const u8) void {
     defer ft.releaseBrowser();
 
     var stdout = std.fs.File.stdout().writer(&.{});
-    lp.runScript(app, &browser, path, &stdout.interface) catch |err| {
-        log.fatal(.app, "script error", .{ .err = err, .path = path });
-    };
+    // `runScript` already logs `script error` with line/col/reason on
+    // failure; just swallow the propagated error here.
+    lp.runScript(app, &browser, path, &stdout.interface) catch {};
 }
 
 fn mcpThread(allocator: std.mem.Allocator, app: *App) void {

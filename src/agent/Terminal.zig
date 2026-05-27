@@ -200,13 +200,6 @@ fn isKnownCallable(name: []const u8) bool {
     return false;
 }
 
-fn callableHasPrefix(name: []const u8) bool {
-    for (all_callable_names) |n| {
-        if (std.ascii.startsWithIgnoreCase(n, name)) return true;
-    }
-    return false;
-}
-
 // --- Highlighter ----------------------------------------------------------
 
 fn highlighterCallback(henv: ?*c.ic_highlight_env_t, input: [*c]const u8, _: ?*anyopaque) callconv(.c) void {

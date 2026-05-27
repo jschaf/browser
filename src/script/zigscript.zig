@@ -16,21 +16,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-//! ZigScript: the Zig-syntax replay artifact for Lightpanda.
-//!
-//! A script is a sequence of Zig statements that drive the browser via a
-//! fixed set of host functions (goto, extract, click, …). We wrap the
-//! user's statements in a stub function before handing the buffer to
-//! `std.zig.Ast.parse`, then walk the resulting AST against a small
-//! interpreter. The Zig parser only does syntax; we never type-check.
-//!
-//! Surface includes: `const`/`var` declarations and field assignment;
-//! struct/array literals; array indexing and slicing (with end-clamped
-//! to length); `for (slice) |item|` with reference payload semantics
-//! (loop var aliases the array element so body mutations persist);
-//! `if`/`else`; `return`; member access; calls to host functions; and
-//! `++` for runtime string/array concat (stringifies non-array
-//! operands). Everything else parses but the evaluator errors loudly.
+//! Zig-syntax replay DSL for Lightpanda. User source is wrapped in a
+//! stub function and fed to `std.zig.Ast.parse`; we then walk the AST
+//! with a small interpreter. The Zig parser only does syntax; we never
+//! type-check. The driver guidance in `src/script.zig` enumerates the
+//! supported surface for LLMs.
 
 const std = @import("std");
 const lp = @import("lightpanda");
@@ -42,9 +32,8 @@ const Ast = std.zig.Ast;
 const wrap_prefix = "pub fn __lp_script() void {\n";
 const wrap_suffix = "\n}\n";
 
-/// Dynamic value flavor. Aliased to `std.json.Value` so struct/array
-/// literals integrate with the existing extract pipeline (which already
-/// speaks JSON) at zero conversion cost.
+/// Aliased to `std.json.Value` so struct/array literals integrate with
+/// the extract pipeline (which already speaks JSON) at zero conversion.
 pub const Value = std.json.Value;
 
 pub const ParseError = error{
@@ -57,22 +46,15 @@ pub const RuntimeError = error{
     UnknownFunction,
     BadArgCount,
     BadArgType,
-    /// Member access on a non-object, or missing field.
     BadFieldAccess,
-    /// Assignment target isn't a recognized lvalue (identifier or field
-    /// access).
     InvalidAssignTarget,
-    /// `for (x) |…|` where `x` doesn't evaluate to an array.
     NotIterable,
-    /// `if (cond)` where cond doesn't evaluate to a bool.
     NotBoolean,
-    /// Comparison operator received types it doesn't know how to compare.
     UncomparableTypes,
     InvalidStringLiteral,
     InvalidNumberLiteral,
-    /// A real-browser host fn (RealHost) failed inside `lp.tools.call`,
-    /// or its in-band `is_error` was true. Reason is propagated through
-    /// `RealHost.last_error_text`.
+    /// `lp.tools.call` raised or set `is_error`. Caller reads
+    /// `RealHost.last_error_text` for context.
     HostCallFailed,
 } || std.mem.Allocator.Error;
 
@@ -99,16 +81,15 @@ pub const Script = struct {
         self.allocator.free(self.source);
     }
 
-    /// Map a byte offset in the wrapped `source` back to the user's
-    /// original source. Returns 0 for anything inside the wrapper.
+    /// Wrapped offset → user offset. Returns 0 for anything inside the
+    /// wrap_prefix (caller treats 0 as "outside user source").
     pub fn userOffset(_: *const Script, wrapped_offset: usize) usize {
         if (wrapped_offset < wrap_prefix.len) return 0;
         return wrapped_offset - wrap_prefix.len;
     }
 
-    /// 1-indexed (line, column) of a node's first token within the
-    /// user's original source. `wrap_prefix` ends with a newline, so
-    /// subtract one line to skip it.
+    /// (line, column) of a node's first token in the user's source.
+    /// `wrap_prefix` ends with a newline, so subtract one to skip it.
     pub fn nodeLocation(self: *const Script, node: Ast.Node.Index) struct { line: usize, column: usize } {
         const loc = self.ast.tokenLocation(0, self.ast.firstToken(node));
         const line = if (loc.line >= 1) loc.line else 0;
@@ -116,27 +97,16 @@ pub const Script = struct {
     }
 };
 
-/// Three-state parse outcome the REPL needs. `incomplete` means the
-/// parser failed but every non-note error points past the end of the
-/// user's typed input (i.e. into the wrapper's tail) — so the user is
-/// mid-block and we should keep buffering. `syntax_error` means a real
-/// error landed inside the typed text. Already-printed if `err_writer`
-/// was non-null; the union itself carries no error payload.
+/// `.incomplete` = parse errors all land past the user's typed input
+/// (mid-block; REPL should keep buffering). `.syntax_error` = a real
+/// error inside the typed text (already rendered to `err_writer` if
+/// non-null). `.ok` owns its Script (caller deinits); the other variants
+/// clean up internally.
 pub const ParseOutcome = union(enum) {
     ok: Script,
     incomplete,
     syntax_error,
 };
-
-/// Parse `user_source` wrapped in the standard stub function and report
-/// whether it's a complete program, mid-typing, or a real syntax error.
-///
-/// When `err_writer` is non-null, the first non-note error is rendered
-/// to it before returning `.syntax_error` (line + column + Zig's own
-/// error message). Callers that don't need pretty errors pass `null`.
-///
-/// Lifetime: `.ok` returns a Script owning its own buffer + AST (caller
-/// deinits). `.incomplete` and `.syntax_error` clean up internally.
 pub fn parseStatus(
     allocator: std.mem.Allocator,
     user_source: []const u8,
@@ -207,26 +177,13 @@ pub const Host = struct {
     callFn: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, name: []const u8, args: []const Value) RuntimeError!Value,
 };
 
-/// Adapter that lets a DSL script drive a real Lightpanda browser
-/// session. Routes each host call through `lp.tools.call`, doing two
-/// pieces of impedance matching:
-///
-///   1. Argument shape. Every tool call passes a single struct literal
-///      (`goto(.{ .url = "https://x" })`), which becomes the JSON object
-///      `lp.tools.call` expects. `extract` is the one twist — its struct
-///      is the user's output schema, so we stringify it and rewrap as
-///      `{ schema: "<json>" }`.
-///
-///   2. Result shape. `extract` returns a JSON-stringified result —
-///      decode back to a `Value` so scripts can navigate it. Other tools
-///      return human-readable text, surfaced as a `.string` value. Tools
-///      with no useful return (`goto`, `click`, …) yield `.null`.
+/// Routes script-level calls through `lp.tools.call` (see `coerceArgs`
+/// / `decodeResult` for the arg/result shape conversions).
 pub const RealHost = struct {
     session: *lp.Session,
     registry: *lp.CDPNode.Registry,
-    /// Populated when `lp.tools.call` returns `is_error = true` (eval /
-    /// extract surfaced a JS-level error) or raised. Callers that hit
-    /// `error.HostCallFailed` read this for context.
+    /// Reason text for the last `error.HostCallFailed`. Set when
+    /// `lp.tools.call` raises or returns `is_error`.
     last_error_text: ?[]const u8 = null,
 
     pub fn asHost(self: *RealHost) Host {
@@ -253,11 +210,9 @@ pub const RealHost = struct {
     }
 };
 
-/// Convert DSL-shaped args to the single `?std.json.Value` arguments
-/// blob `browser_tools.call` expects. Tools take a single struct literal,
-/// which we pass through unchanged. `extract` is the exception — its
-/// struct is the user's output schema, so we stringify it and rewrap as
-/// `{ schema: "<json>" }`.
+/// Script args (one struct literal) → the `?std.json.Value` arguments
+/// blob `browser_tools.call` expects. `extract`'s struct is the user's
+/// output schema; stringify and rewrap as `{ schema: "<json>" }`.
 pub fn coerceArgs(arena: std.mem.Allocator, tool: BrowserTool, args: []const Value) RuntimeError!?Value {
     if (args.len == 0) return null;
     if (args.len != 1) return error.BadArgCount;
@@ -274,10 +229,9 @@ pub fn coerceArgs(arena: std.mem.Allocator, tool: BrowserTool, args: []const Val
     return args[0];
 }
 
-/// Tool output is a `[]const u8`. For `extract`, that's a JSON blob —
-/// parse it back so scripts can field-access the result. Tools with no
-/// payload (`goto`, `click`, …) return `.null`. The rest surface as
-/// strings.
+/// `extract` output is a JSON blob — re-parse so scripts can
+/// field-access it. Side-effecting tools (`goto`, `click`, …) yield
+/// `.null`; the rest surface as `.string`.
 pub fn decodeResult(arena: std.mem.Allocator, tool: BrowserTool, text: []const u8) RuntimeError!Value {
     if (tool == .extract) {
         return std.json.parseFromSliceLeaky(Value, arena, text, .{}) catch return error.BadArgType;
@@ -355,8 +309,6 @@ pub const Vm = struct {
         return try self.evalBlock(&script.ast, script.body);
     }
 
-    /// Walk a block's statements until one returns a Value (i.e. a
-    /// `return` was reached) or the block ends.
     fn evalBlock(self: *Vm, ast: *const Ast, node: Ast.Node.Index) RuntimeError!?Value {
         var buf: [2]Ast.Node.Index = undefined;
         const stmts = ast.blockStatements(&buf, node) orelse return error.UnsupportedSyntax;
@@ -368,7 +320,6 @@ pub const Vm = struct {
 
     fn evalStmt(self: *Vm, ast: *const Ast, node: Ast.Node.Index) RuntimeError!?Value {
         const tag = ast.nodeTag(node);
-        // Block as statement (e.g. naked `{ ... }`).
         switch (tag) {
             .block_two, .block_two_semicolon, .block, .block_semicolon => return self.evalBlock(ast, node),
             .@"return" => {
@@ -419,9 +370,9 @@ pub const Vm = struct {
                 const fd = ast.nodeData(lhs).node_and_token;
                 const parent = try self.lvaluePtr(ast, fd[0]);
                 if (parent.* != .object) return error.BadFieldAccess;
-                // Dupe the field name into the Vm arena — the Script that
-                // owns ast.source may be deinit'd long before the object
-                // (REPL: one Script per input, env outlives them all).
+                // Dupe into Vm arena: the Script owning ast.source can
+                // outlive its tokens in REPL mode (one Script per input,
+                // env outlives them).
                 const field = try self.arena.allocator().dupe(u8, ast.tokenSlice(fd[1]));
                 try parent.object.put(field, rhs_val);
                 return null;
@@ -431,36 +382,27 @@ pub const Vm = struct {
     }
 
     fn evalFor(self: *Vm, ast: *const Ast, f: Ast.full.For) RuntimeError!?Value {
-        // Single-input form only (`for (xs) |x|`). Multi-input + range
-        // forms are out of scope until a real script needs them.
+        // Single-input form only — multi-input / range forms aren't in
+        // any real script yet.
         if (f.ast.inputs.len != 1) return error.UnsupportedSyntax;
 
-        // The loop body mutates through the payload (e.g. `story.x = y`).
-        // To make those writes land in the source array, we point the
-        // payload at `&items[i]` rather than at a copy.
+        // Payload binds to `&items[i]` so `story.x = y` lands in the
+        // source array. `|*item|` and `|item|` both bind by ref.
         const slice_ptr = try self.lvaluePtr(ast, f.ast.inputs[0]);
         if (slice_ptr.* != .array) return error.NotIterable;
 
-        // `|item|` and `|*item|` are treated the same — both bind by ref.
-        // The `*` token (if present) sits at payload_token and the name
-        // follows it.
         const pt = f.payload_token;
         const name_tok = if (ast.tokenTag(pt) == .asterisk) pt + 1 else pt;
         const item_name = ast.tokenSlice(name_tok);
 
         const arena = self.arena.allocator();
         const dup_name = try arena.dupe(u8, item_name);
-
-        // Snapshot any prior binding so we can restore on loop exit (the
-        // user might have a variable called the same thing in the outer
-        // scope).
         const prior = self.env.get(item_name);
 
         var i: usize = 0;
         while (i < slice_ptr.array.items.len) : (i += 1) {
             try self.env.put(arena, dup_name, &slice_ptr.array.items[i]);
             if (try self.evalStmt(ast, f.ast.then_expr)) |v| {
-                // early `return` inside the body
                 if (prior) |p| try self.env.put(arena, dup_name, p) else _ = self.env.remove(item_name);
                 return v;
             }
@@ -539,8 +481,8 @@ pub const Vm = struct {
                 const len = arr.array.items.len;
                 const start_val = try self.evalExpr(ast, s.ast.start);
                 if (start_val != .integer or start_val.integer < 0) return self.fail(s.ast.start, "slice start must be a non-negative integer", .{}, error.BadArgType);
-                // Clamp bounds so `arr[0..5]` on a shorter array just yields
-                // what's there. start > end (a real inversion) still errors.
+                // Clamp so `arr[0..5]` on a shorter array yields what's
+                // there; `start > end` (inversion) still errors below.
                 const start = @min(@as(usize, @intCast(start_val.integer)), len);
                 const end: usize = if (s.ast.end.unwrap()) |end_node| blk: {
                     const end_val = try self.evalExpr(ast, end_node);
@@ -560,9 +502,8 @@ pub const Vm = struct {
                 const lhs = try self.evalExpr(ast, data[0]);
                 const rhs = try self.evalExpr(ast, data[1]);
                 const arena = self.arena.allocator();
-                // Array-array concat keeps the array shape; everything else
-                // stringifies and concatenates as text. That subsumes `fmt`
-                // for the common "prefix + value" templates.
+                // array ++ array stays an array; anything else
+                // stringifies and joins (subsumes `fmt`).
                 if (lhs == .array and rhs == .array) {
                     var out: std.json.Array = .init(arena);
                     try out.appendSlice(lhs.array.items);
@@ -589,11 +530,9 @@ pub const Vm = struct {
         }
     }
 
-    /// Resolve a node as a `*Value`. Identifiers point into the env;
-    /// `field_access` walks `.object.getPtr` through the chain. Any other
-    /// expression evaluates to a value and gets stuffed into a fresh
-    /// arena slot, so callers (e.g. `for`) can always treat the result
-    /// uniformly even when the source is a literal or call return.
+    /// Resolve a node as a `*Value`. Identifiers/fields point into the
+    /// env; anything else evaluates into a fresh arena slot so callers
+    /// (e.g. `for`) get a uniform pointer either way.
     fn lvaluePtr(self: *Vm, ast: *const Ast, node: Ast.Node.Index) RuntimeError!*Value {
         switch (ast.nodeTag(node)) {
             .identifier => {
@@ -642,13 +581,10 @@ pub const Vm = struct {
         var obj: std.json.ObjectMap = .init(arena);
         try obj.ensureTotalCapacity(si.ast.fields.len);
         for (si.ast.fields) |field_node| {
-            // `.name = value` lays down three tokens before the value:
-            // `.`, NAME, `=`. The value's first token has index N; the
-            // name is at N-2.
+            // `.name = value` lays down `.`, NAME, `=` before the value,
+            // so the name token is at `first_token - 2`. Dupe it into
+            // our arena because Script.source can outlive its tokens.
             const value_first_tok = ast.firstToken(field_node);
-            // Dupe the field name into the Vm arena — `ast.tokenSlice`
-            // aliases into `Script.source`, which the REPL deinits per
-            // input while the resulting object outlives many inputs.
             const name = try arena.dupe(u8, ast.tokenSlice(value_first_tok - 2));
             const val = try self.evalExpr(ast, field_node);
             try obj.put(name, val);
@@ -677,16 +613,11 @@ pub const Vm = struct {
     }
 };
 
-/// Primitive deep equality. Defined only for cases scripts plausibly
-/// hit — strings, numbers, bools, nulls. Object/array comparison is left
-/// as `UncomparableTypes` until a real use case appears.
+/// Deep equality for scalar values. Cross-type compares are false
+/// (rather than an error) so boolean conditions like `x == "" or x ==
+/// null` work. Objects/arrays raise `UncomparableTypes`.
 fn valueEqual(a: Value, b: Value) RuntimeError!bool {
-    if (@as(std.meta.Tag(Value), a) != @as(std.meta.Tag(Value), b)) {
-        // Cross-type compare — except null==null which is handled by the
-        // tag check above. Treat as not-equal rather than erroring; this
-        // matches JS `==` enough for boolean conditions.
-        return false;
-    }
+    if (@as(std.meta.Tag(Value), a) != @as(std.meta.Tag(Value), b)) return false;
     return switch (a) {
         .null => true,
         .bool => a.bool == b.bool,
@@ -883,9 +814,10 @@ test "Vm: pointer payload `|*x|` works same as `|x|`" {
     try std.testing.expectEqual(@as(i64, 7), r.array.items[0].object.get("v").?.integer);
 }
 
-test "Vm: ++ concatenates strings and arrays" {
+test "Vm: ++ concatenates strings, arrays, and mixed operands" {
     var script = try Script.parse(std.testing.allocator,
-        \\const s = "foo" ++ "bar";
+        \\const id = 42;
+        \\const s = "id=" ++ id ++ "&v=x";
         \\const xs = .{ 1, 2 } ++ .{ 3, 4 };
         \\return .{ .s = s, .xs = xs };
     );
@@ -896,7 +828,7 @@ test "Vm: ++ concatenates strings and arrays" {
     defer vm.deinit();
 
     const r = (try vm.run(&script)).?;
-    try std.testing.expectEqualStrings("foobar", r.object.get("s").?.string);
+    try std.testing.expectEqualStrings("id=42&v=x", r.object.get("s").?.string);
     const xs = r.object.get("xs").?.array;
     try std.testing.expectEqual(@as(usize, 4), xs.items.len);
     try std.testing.expectEqual(@as(i64, 1), xs.items[0].integer);
@@ -1008,21 +940,6 @@ test "Vm: != comparison" {
 
     const r = (try vm.run(&script)).?;
     try std.testing.expectEqual(@as(i64, 1), r.integer);
-}
-
-test "Vm: ++ stringifies non-string operands" {
-    var script = try Script.parse(std.testing.allocator,
-        \\const id = 42;
-        \\return "/item?id=" ++ id ++ "&v=" ++ "x";
-    );
-    defer script.deinit();
-    var host = TestHost{};
-    defer host.deinit(std.testing.allocator);
-    var vm = Vm.init(std.testing.allocator, host.asHost());
-    defer vm.deinit();
-
-    const r = (try vm.run(&script)).?;
-    try std.testing.expectEqualStrings("/item?id=42&v=x", r.string);
 }
 
 test "Vm: HN-shaped script end-to-end" {
