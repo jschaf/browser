@@ -196,7 +196,7 @@ pub fn fetch(app: *App, browser: *Browser, url: [:0]const u8, opts: FetchOpts) !
     try writer.flush();
 }
 
-/// Run a Zig-DSL replay script (`lp run script.lp`) against a fresh
+/// Run a zigscript replay file (`lp run script.zs`) against a fresh
 /// session. Parses the file, walks the AST against the interpreter, and
 /// JSON-prints the `return` value to stdout. The script issues its own
 /// `goto` / navigation calls — there's nothing implicit here.
