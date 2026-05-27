@@ -209,16 +209,11 @@ fn callableHasPrefix(name: []const u8) bool {
 
 // --- Highlighter ----------------------------------------------------------
 
-/// Walk the Zig tokenizer over the buffer and emit isocline highlight
-/// ranges per token. Identifiers are deferred one step so `<name>(` can
-/// be recognised and styled as a callable.
 fn highlighterCallback(henv: ?*c.ic_highlight_env_t, input: [*c]const u8, _: ?*anyopaque) callconv(.c) void {
     const text_z: [*:0]const u8 = @ptrCast(input);
     const text = std.mem.sliceTo(text_z, 0);
     if (text.len == 0) return;
 
-    // `#` REPL directive line: colour the whole thing as a prompt-to-LLM
-    // marker (yellow-bold matches `$LP_*` — "this text is routed away").
     if (text[0] == '#') {
         c.ic_highlight(henv, 0, @intCast(text.len), style_var.ptr);
         return;
@@ -234,8 +229,9 @@ fn highlighterCallback(henv: ?*c.ic_highlight_env_t, input: [*c]const u8, _: ?*a
         const start: c_long = @intCast(tok.loc.start);
         const len: c_long = @intCast(tok.loc.end - tok.loc.start);
 
-        // Resolve any pending identifier before classifying the current
-        // token — `name(` triggers the callable highlight.
+        // Identifier-then-`(` is the only contextual case; defer the
+        // identifier so we can colour it as a callable when the next
+        // token confirms.
         if (pending_ident) |id| {
             const id_text = text[id.loc.start..id.loc.end];
             const id_len: c_long = @intCast(id.loc.end - id.loc.start);
@@ -254,7 +250,6 @@ fn highlighterCallback(henv: ?*c.ic_highlight_env_t, input: [*c]const u8, _: ?*a
         } else if (tok.tag == .number_literal) {
             c.ic_highlight(henv, start, len, style_num.ptr);
         } else if (tok.tag == .builtin) {
-            // `@import`, `@as`, … — not in zigscript today but lex cleanly.
             c.ic_highlight(henv, start, len, style_callable.ptr);
         } else if (std.mem.startsWith(u8, tag_name, "keyword_")) {
             c.ic_highlight(henv, start, len, style_keyword.ptr);
@@ -297,12 +292,21 @@ const CursorContext = union(enum) {
     none,
 };
 
-fn classifyCursor(text: []const u8) CursorContext {
+fn classifyCursor(text_in: []const u8) CursorContext {
+    if (text_in.len == 0) return .none;
+
+    // isocline's hint callback gets the full buffer, not a prefix; trailing
+    // `)` / `]` / `}` are almost always autoclose pairs of opens the cursor
+    // sits inside, so drop them to recover the user's typing position.
+    var text = text_in;
+    while (text.len > 0) {
+        const last = text[text.len - 1];
+        if (last == ')' or last == ']' or last == '}') {
+            text = text[0 .. text.len - 1];
+        } else break;
+    }
     if (text.len == 0) return .none;
 
-    // Quick check for `$LP_…` in a trailing string: scan back for `$`
-    // and ensure everything between it and EOL is identifier-y AND that
-    // an unclosed `"` precedes the `$`.
     if (std.mem.lastIndexOfScalar(u8, text, '$')) |dollar| {
         const partial = text[dollar + 1 ..];
         var ident_only = true;
@@ -317,8 +321,6 @@ fn classifyCursor(text: []const u8) CursorContext {
         }
     }
 
-    // Trailing identifier (possibly empty if cursor sits right after a
-    // non-identifier character).
     var ident_start: usize = text.len;
     while (ident_start > 0) {
         const ch = text[ident_start - 1];
@@ -327,15 +329,10 @@ fn classifyCursor(text: []const u8) CursorContext {
         } else break;
     }
     const partial = text[ident_start..];
-    // If the partial isn't a leading-letter/underscore identifier, treat
-    // as no-context (don't offer completions mid-string, etc.).
     if (partial.len > 0 and !std.ascii.isAlphabetic(partial[0]) and partial[0] != '_') {
         return .none;
     }
 
-    // Walk backward over leading whitespace before `ident_start` to find
-    // what precedes the identifier. If it's `(` or `,` and the preceding
-    // non-trivia token is `<callable_name>(`, we're in a call-args slot.
     if (callContextBefore(text, ident_start)) |ctx| {
         return .{ .call_args = .{ .name = ctx.name, .body = ctx.body } };
     }
@@ -343,9 +340,41 @@ fn classifyCursor(text: []const u8) CursorContext {
     return .{ .identifier = partial };
 }
 
-/// True iff `text` contains an unclosed `"…` or `'…` string literal
-/// (cursor is inside it). Cheap state machine; ignores Zig's `\\` raw
-/// strings since they're line-oriented and not relevant for cursor-context.
+/// Each top-level comma marks one positional arg already supplied to
+/// the surrounding call; nested-struct commas don't count.
+fn topLevelCommas(body: []const u8) usize {
+    var depth: usize = 0;
+    var in_string: ?u8 = null;
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < body.len) : (i += 1) {
+        const ch = body[i];
+        if (in_string) |q| {
+            if (ch == '\\' and i + 1 < body.len) {
+                i += 1;
+                continue;
+            }
+            if (ch == q) in_string = null;
+            continue;
+        }
+        switch (ch) {
+            '"', '\'' => in_string = ch,
+            '(', '[', '{' => depth += 1,
+            ')', ']', '}' => if (depth > 0) {
+                depth -= 1;
+            },
+            ',' => if (depth == 0) {
+                n += 1;
+            },
+            else => {},
+        }
+    }
+    return n;
+}
+
+/// True iff `text` ends inside an open `"…` or `'…` string literal.
+/// Multi-line `\\` raw strings aren't tracked — not relevant for cursor
+/// context.
 fn hasUnclosedString(text: []const u8) bool {
     var i: usize = 0;
     var open: ?u8 = null;
@@ -370,12 +399,10 @@ const CallContext = struct {
     body: []const u8,
 };
 
-/// If the cursor (at `cursor_offset`) sits inside an open paren whose
-/// preceding token is a known callable identifier, return that context.
-/// Currently looks one level deep — nested `inner(outer(<cursor>)` isn't
-/// handled (rare in REPL one-liners).
+/// If the cursor sits inside the innermost unmatched `(` whose preceding
+/// identifier is a known callable, return that context. Single level
+/// only — nested calls aren't handled.
 fn callContextBefore(text: []const u8, cursor_offset: usize) ?CallContext {
-    // Scan back from cursor for the innermost unmatched `(`.
     var depth: i32 = 0;
     var i = cursor_offset;
     var open_paren: ?usize = null;
@@ -402,7 +429,6 @@ fn callContextBefore(text: []const u8, cursor_offset: usize) ?CallContext {
     }
     const lp_idx = open_paren orelse return null;
 
-    // Walk back over the identifier that names the call.
     var name_end = lp_idx;
     while (name_end > 0 and std.ascii.isWhitespace(text[name_end - 1])) name_end -= 1;
     var name_start = name_end;
@@ -459,10 +485,8 @@ fn completionCallback(cenv: ?*c.ic_completion_env_t, prefix: [*c]const u8) callc
         .none, .call_args => return,
         .env_var => |partial| addEnvVarCompletions(cenv, &buf, input, partial),
         .identifier => |partial| {
-            // Empty partial after non-identifier punctuation isn't useful;
-            // tab-completing nothing would dump every name. Require at
-            // least one typed character (or trailing whitespace, which
-            // resolves as zero-length partial too — keep it bailed).
+            // Empty partial would dump every callable name; require a
+            // typed character to filter against.
             if (partial.len == 0) return;
             const head = input[0 .. input.len - partial.len];
             for (all_callable_names) |name| {
@@ -484,8 +508,6 @@ fn hintsCallback(input_c: [*c]const u8, arg: ?*anyopaque) callconv(.c) [*c]const
         .none, .env_var => return null,
         .identifier => |partial| {
             if (partial.len == 0) return null;
-            // Mid-typing a callable name — render the tail of the first
-            // matching tool/builtin.
             for (all_callable_names) |name| {
                 if (!std.ascii.startsWithIgnoreCase(name, partial)) continue;
                 if (name.len == partial.len) return null;
@@ -495,39 +517,176 @@ fn hintsCallback(input_c: [*c]const u8, arg: ?*anyopaque) callconv(.c) [*c]const
             return null;
         },
         .call_args => |cc| {
-            // Cursor inside `<name>(…<cursor>`. If the body is empty,
-            // render the full signature; otherwise leave hinting to the
-            // user's own typing (we don't yet decompose struct-literal
-            // field position).
-            const trimmed = std.mem.trim(u8, cc.body, &std.ascii.whitespace);
-            if (trimmed.len != 0) return null;
             const schema = Schema.findByName(cc.name) orelse return null;
-            return writeHints("", schema.hints) catch return null;
+            return renderCallHint(schema, cc.body) catch null;
         },
     }
 }
 
-/// Join `fragments` into `hint_buf` with single-space separators. Returns
-/// a `[*c]const u8` pointer suitable for the isocline hint callback, or
-/// null when there's nothing useful to render.
-fn writeHints(lead: []const u8, slots: []const Schema.HintSlot) error{Overflow}![*c]const u8 {
+/// Dispatch the hint shape based on whether the cursor is inside a
+/// `.{ … }` struct literal or directly in the call's positional slot.
+fn renderCallHint(schema: *const Schema, body: []const u8) error{Overflow}![*c]const u8 {
+    if (findOpenStructLiteral(body)) |inner_start| {
+        return renderStructHint(schema, body[inner_start..]);
+    }
+    // Positional: only single-required tools accept a bare value, and the
+    // hint only fires before any comma (`,` makes the call invalid Zig).
+    if (schema.required.len != 1) return null;
+    if (topLevelCommas(body) > 0) return null;
+    return writePositional(schema.hints[0]);
+}
+
+/// Inside `.{ …<cursor>`: render a struct-form hint. Empty body → all
+/// slots comma-joined as `<.a>, [.b], [.c]`. Non-empty → next unfilled
+/// slot as ` <.name>` / ` [.name]`.
+fn renderStructHint(schema: *const Schema, struct_body: []const u8) error{Overflow}![*c]const u8 {
+    const trimmed = std.mem.trim(u8, struct_body, &std.ascii.whitespace);
+    if (trimmed.len == 0) {
+        return writeAllStructSlots(schema.hints);
+    }
+    var filled_buf: [Schema.max_hint_slots][]const u8 = undefined;
+    const filled = parseFilledFields(struct_body, &filled_buf);
+    for (schema.hints) |slot| {
+        if (sliceContainsString(filled, slot.name)) continue;
+        return writeStructSlot(slot, true);
+    }
+    return null;
+}
+
+/// Write a single ` <.name>` / ` [.name]` slot with a leading space.
+fn writeStructSlot(slot: Schema.HintSlot, leading_space: bool) error{Overflow}![*c]const u8 {
+    const open: u8 = if (slot.required) '<' else '[';
+    const close: u8 = if (slot.required) '>' else ']';
+    const text = if (leading_space)
+        std.fmt.bufPrintZ(&hint_buf, " {c}.{s}{c}", .{ open, slot.name, close }) catch return error.Overflow
+    else
+        std.fmt.bufPrintZ(&hint_buf, "{c}.{s}{c}", .{ open, slot.name, close }) catch return error.Overflow;
+    return text.ptr;
+}
+
+fn writeAllStructSlots(slots: []const Schema.HintSlot) error{Overflow}![*c]const u8 {
     if (slots.len == 0) return null;
     const cap = hint_buf.len - 1;
-    if (lead.len > cap) return error.Overflow;
-    @memcpy(hint_buf[0..lead.len], lead);
-    var pos: usize = lead.len;
+    var pos: usize = 0;
     for (slots, 0..) |slot, i| {
-        if (i > 0) {
-            if (pos + 1 > cap) return error.Overflow;
-            hint_buf[pos] = ' ';
-            pos += 1;
-        }
-        if (pos + slot.fragment.len > cap) return error.Overflow;
-        @memcpy(hint_buf[pos..][0..slot.fragment.len], slot.fragment);
-        pos += slot.fragment.len;
+        const sep = if (i == 0) "" else ", ";
+        const open: u8 = if (slot.required) '<' else '[';
+        const close: u8 = if (slot.required) '>' else ']';
+        const piece_len = sep.len + 3 + slot.name.len; // "X.Y"...Z = open + '.' + name + close
+        if (pos + piece_len > cap) return error.Overflow;
+        @memcpy(hint_buf[pos..][0..sep.len], sep);
+        pos += sep.len;
+        hint_buf[pos] = open;
+        pos += 1;
+        hint_buf[pos] = '.';
+        pos += 1;
+        @memcpy(hint_buf[pos..][0..slot.name.len], slot.name);
+        pos += slot.name.len;
+        hint_buf[pos] = close;
+        pos += 1;
     }
     hint_buf[pos] = 0;
     return @ptrCast(&hint_buf);
+}
+
+/// Bare positional value (no struct literal): ` <url>` etc.
+fn writePositional(slot: Schema.HintSlot) error{Overflow}![*c]const u8 {
+    const text = std.fmt.bufPrintZ(&hint_buf, " {s}", .{slot.fragment}) catch return error.Overflow;
+    return text.ptr;
+}
+
+/// Find the byte offset just after the depth-0 `.{` that's still open at
+/// `body`'s end. Returns null if no struct literal is open at this level.
+fn findOpenStructLiteral(body: []const u8) ?usize {
+    var depth: u32 = 0;
+    var in_string: ?u8 = null;
+    var open_at: ?usize = null;
+    var i: usize = 0;
+    while (i < body.len) : (i += 1) {
+        const ch = body[i];
+        if (in_string) |q| {
+            if (ch == '\\' and i + 1 < body.len) {
+                i += 1;
+                continue;
+            }
+            if (ch == q) in_string = null;
+            continue;
+        }
+        switch (ch) {
+            '"', '\'' => in_string = ch,
+            '(', '[' => depth += 1,
+            ')', ']' => if (depth > 0) {
+                depth -= 1;
+            },
+            '{' => {
+                // `.{` at depth 0 marks the call's struct-literal arg.
+                var j: isize = @as(isize, @intCast(i)) - 1;
+                while (j >= 0 and std.ascii.isWhitespace(body[@intCast(j)])) j -= 1;
+                if (depth == 0 and open_at == null and j >= 0 and body[@intCast(j)] == '.') {
+                    open_at = i + 1;
+                }
+                depth += 1;
+            },
+            '}' => {
+                if (depth > 0) depth -= 1;
+                if (depth == 0) open_at = null;
+            },
+            else => {},
+        }
+    }
+    return open_at;
+}
+
+/// Extract field names that already have `.name = …` assignments at the
+/// top level of the struct body. Buffer is provided by caller (small,
+/// bounded by `Schema.max_hint_slots`).
+fn parseFilledFields(body: []const u8, buf: [][]const u8) [][]const u8 {
+    var n: usize = 0;
+    var depth: u32 = 0;
+    var in_string: ?u8 = null;
+    var i: usize = 0;
+    while (i < body.len) : (i += 1) {
+        const ch = body[i];
+        if (in_string) |q| {
+            if (ch == '\\' and i + 1 < body.len) {
+                i += 1;
+                continue;
+            }
+            if (ch == q) in_string = null;
+            continue;
+        }
+        switch (ch) {
+            '"', '\'' => in_string = ch,
+            '(', '[', '{' => depth += 1,
+            ')', ']', '}' => if (depth > 0) {
+                depth -= 1;
+            },
+            '.' => if (depth == 0) {
+                const name_start = i + 1;
+                var name_end = name_start;
+                while (name_end < body.len) : (name_end += 1) {
+                    const c2 = body[name_end];
+                    if (!std.ascii.isAlphanumeric(c2) and c2 != '_') break;
+                }
+                if (name_end > name_start) {
+                    var k = name_end;
+                    while (k < body.len and std.ascii.isWhitespace(body[k])) k += 1;
+                    if (k < body.len and body[k] == '=' and n < buf.len) {
+                        buf[n] = body[name_start..name_end];
+                        n += 1;
+                    }
+                }
+                i = if (name_end > 0) name_end - 1 else i;
+            },
+            else => {},
+        }
+    }
+    return buf[0..n];
+}
+
+fn sliceContainsString(haystack: [][]const u8, needle: []const u8) bool {
+    for (haystack) |n| if (std.mem.eql(u8, n, needle)) return true;
+    return false;
 }
 
 pub fn readLine(prompt: [*:0]const u8) ?[]const u8 {

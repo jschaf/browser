@@ -17,12 +17,9 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Host adapter the agent REPL hands to a persistent `zigscript.Vm`.
-//! Wraps `zigscript.coerceArgs`/`decodeResult` for browser-tool dispatch
-//! (same path `lp run` takes), plus a small set of REPL-only builtins
-//! (`quit`/`help`/`verbosity`) that aren't exposed when a saved `.zig`
-//! script runs through `lp run`. Each host call drives the green/red ●
-//! terminal outcome line — same per-tool feedback the old
-//! slash-command REPL printed.
+//! Browser-tool dispatch goes through the same path `lp run` uses;
+//! `quit`/`help`/`verbosity` are REPL-only builtins not exposed when a
+//! saved script runs via `lp run`.
 
 const std = @import("std");
 const lp = @import("lightpanda");
@@ -41,8 +38,6 @@ session: *lp.Session,
 registry: *CDPNode.Registry,
 terminal: *Terminal,
 quit_requested: bool = false,
-/// Populated when a host call fails so the caller can surface the reason
-/// on `error.HostCallFailed`.
 last_error_text: ?[]const u8 = null,
 
 pub fn asHost(self: *ReplHost) zigscript.Host {
@@ -57,9 +52,6 @@ fn call(
 ) zigscript.RuntimeError!zigscript.Value {
     const self: *ReplHost = @ptrCast(@alignCast(ctx));
 
-    // REPL-only builtins — intercepted before browser-tool dispatch so
-    // the same names don't collide with anything real and don't appear
-    // in `lp run` (which uses `zigscript.RealHost`).
     if (std.mem.eql(u8, name, "quit")) return self.handleQuit(args);
     if (std.mem.eql(u8, name, "help")) return self.handleHelp(args);
     if (std.mem.eql(u8, name, "verbosity")) return self.handleVerbosity(args);
@@ -86,8 +78,6 @@ fn call(
         return error.HostCallFailed;
     }
 
-    // Same output split as the old slash REPL: tools whose payload is the
-    // answer print it directly; action tools get a one-line ● status.
     if (tool.producesData()) {
         self.terminal.printAssistant(result.text);
     } else {

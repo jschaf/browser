@@ -326,9 +326,6 @@ fn runTurn(self: *Agent, input: TurnInput) bool {
 }
 
 fn runRepl(self: *Agent) void {
-    // Persistent Vm + ReplHost for the REPL session. Env bindings carry
-    // forward across inputs (`const x = goto(...)` then `markdown(x)` on
-    // the next line works).
     var repl_host: ReplHost = .{
         .session = self.session,
         .registry = &self.node_registry,
@@ -347,26 +344,22 @@ fn runRepl(self: *Agent) void {
     }
     log.debug(.app, "tools loaded", .{ .count = globalTools().len });
 
-    // Accumulating buffer across submissions while parseStatus says
-    // `.incomplete` (open brace/paren/string). Cleared after a complete
-    // input runs or a real syntax error fires.
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(self.allocator);
 
     repl: while (true) {
-        const prompt: [*:0]const u8 = if (buf.items.len == 0) "lp> " else "... ";
+        const prompt: [*:0]const u8 = if (buf.items.len == 0) "" else "... ";
         const line = Terminal.readLine(prompt) orelse break;
         defer Terminal.freeLine(line);
 
-        // Idle Ctrl-C between turns sets the cancel flag without clearing
-        // V8's terminate state; drain both before the next eval.
+        // V8's terminate state has to be cleared alongside cancel_requested,
+        // or the next host call's runner trips immediately.
         if (self.cancel_requested.swap(false, .acq_rel)) {
             self.browser.env.cancelTerminate();
         }
 
-        // `#` prefix on a fresh buffer routes the rest as a natural-
-        // language prompt. Inside a buffered block `#` would just be a
-        // parse error, so this only triggers when buf is empty.
+        // `#` only triggers on a fresh buffer — mid-block it would just
+        // be a parse error.
         if (buf.items.len == 0) {
             const trimmed = std.mem.trim(u8, line, &std.ascii.whitespace);
             if (trimmed.len == 0) continue :repl;
@@ -422,10 +415,6 @@ fn runRepl(self: *Agent) void {
                 };
                 repl_host.last_error_text = null;
 
-                // Pretty-print the `return` value when the script
-                // produced one. Action-only inputs (e.g. `goto(...)`)
-                // return null — host calls have already shown their
-                // outcome through the terminal `●` lines.
                 if (result) |v| {
                     var pretty: std.Io.Writer.Allocating = .init(self.allocator);
                     defer pretty.deinit();

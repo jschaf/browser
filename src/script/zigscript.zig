@@ -82,8 +82,7 @@ pub const Script = struct {
     body: Ast.Node.Index,
 
     pub fn parse(allocator: std.mem.Allocator, user_source: []const u8) ParseError!Script {
-        // With a null err_writer the writer-error branch is unreachable; the
-        // function only allocates and parses.
+        // Writer-error branch is unreachable with err_writer = null.
         const outcome = parseStatus(allocator, user_source, null) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => unreachable,
@@ -157,19 +156,15 @@ pub fn parseStatus(
         } };
     }
 
-    // Classify: incomplete iff every non-note error's token starts at or
-    // past the user-input cutoff (i.e. error is in the wrapper's tail or
-    // pointing at the appended `}`/EOF). Any error inside the user's
-    // typed bytes is a real syntax error.
+    // Incomplete iff every non-note error lands at or past the user's
+    // typed cutoff (the wrapper's tail / EOF). `token_is_prev` blames the
+    // previous token, so step forward one to find the real offender.
     const user_end = wrap_prefix.len + user_source.len;
     var has_user_error = false;
     var first_err: ?Ast.Error = null;
     for (ast.errors) |err| {
         if (err.is_note) continue;
         if (first_err == null) first_err = err;
-        // `token_is_prev` means the error blames the token *before* the
-        // offending one (parser convention for "expected X after this");
-        // follow it to the real offender.
         const offender = if (err.token_is_prev) err.token + 1 else err.token;
         if (ast.tokenStart(offender) < user_end) {
             has_user_error = true;
@@ -186,8 +181,6 @@ pub fn parseStatus(
     if (err_writer) |w| {
         const err = first_err.?;
         const loc = ast.tokenLocation(0, err.token);
-        // Subtract the wrapper's leading `pub fn …() void {\n` so the
-        // line number matches what the user typed.
         const user_line = if (loc.line >= 1) loc.line else 0;
         try w.print("line {d}:{d}: ", .{ user_line, loc.column + 1 });
         try ast.renderError(err, w);

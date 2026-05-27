@@ -46,8 +46,8 @@ pub const FieldEntry = struct {
     field_type: FieldType,
 };
 
-/// REPL argument-syntax hint slot. `fragment` is pre-rendered as `<name>`
-/// for required and `[name=…]` for optional.
+/// Slot rendered in REPL hint text: `<name>` for required, `[name]` for
+/// optional.
 pub const HintSlot = struct {
     name: []const u8,
     required: bool,
@@ -181,7 +181,7 @@ fn buildHints(arena: std.mem.Allocator, required: []const []const u8, fields: []
         out[idx] = .{
             .name = f.name,
             .required = false,
-            .fragment = try std.fmt.allocPrint(arena, "[{s}=…]", .{f.name}),
+            .fragment = try std.fmt.allocPrint(arena, "[{s}]", .{f.name}),
         };
         idx += 1;
     }
