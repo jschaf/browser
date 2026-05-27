@@ -387,11 +387,25 @@ fn runRepl(self: *Agent) void {
 
         var err_writer: std.Io.Writer.Allocating = .init(self.allocator);
         defer err_writer.deinit();
-        const outcome = script.zigscript.parseStatus(self.allocator, buf.items, &err_writer.writer) catch |err| {
+        var outcome = script.zigscript.parseStatus(self.allocator, buf.items, &err_writer.writer) catch |err| {
             self.terminal.printError("parse failed: {s}", .{@errorName(err)});
             buf.clearRetainingCapacity();
             continue :repl;
         };
+
+        // REPL convenience: a forgotten trailing `;` on an otherwise
+        // complete statement shouldn't stall the prompt. Retry once with
+        // `;` appended; open `{`/`(` still parse as .incomplete so the
+        // wait-for-more loop is unaffected.
+        if (outcome != .ok) retry: {
+            buf.append(self.allocator, ';') catch break :retry;
+            const retry_result: ?script.zigscript.ParseOutcome =
+                script.zigscript.parseStatus(self.allocator, buf.items, null) catch null;
+            if (retry_result) |r| switch (r) {
+                .ok => outcome = r,
+                else => _ = buf.pop(),
+            } else _ = buf.pop();
+        }
 
         switch (outcome) {
             .incomplete => continue :repl,
