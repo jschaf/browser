@@ -70,18 +70,17 @@ stderr_is_tty: bool,
 spinner: Spinner,
 
 /// Flat name list of every known top-level callable (browser tools +
-/// REPL builtins), each `@`-prefixed because agent-provided callables
-/// share the Zig-builtin namespace. Used by the completer for identifier
-/// completion and by the highlighter to colour `<name>(` calls.
+/// REPL builtins). Used by the completer for identifier completion and
+/// by the highlighter to colour `<name>(` calls.
 const all_callable_names: [browser_tools.names.len + repl_builtins.len][]const u8 = blk: {
     var arr: [browser_tools.names.len + repl_builtins.len][]const u8 = undefined;
     var idx: usize = 0;
     for (browser_tools.names) |n| {
-        arr[idx] = "@" ++ n;
+        arr[idx] = n;
         idx += 1;
     }
     for (repl_builtins) |n| {
-        arr[idx] = "@" ++ n;
+        arr[idx] = n;
         idx += 1;
     }
     break :blk arr;
@@ -329,11 +328,8 @@ fn classifyCursor(text_in: []const u8) CursorContext {
             ident_start -= 1;
         } else break;
     }
-    // Pull in a leading `@` so partials like `@got` match `@goto` and the
-    // completer treats them as a single token.
-    if (ident_start > 0 and text[ident_start - 1] == '@') ident_start -= 1;
     const partial = text[ident_start..];
-    if (partial.len > 0 and partial[0] != '@' and !std.ascii.isAlphabetic(partial[0]) and partial[0] != '_') {
+    if (partial.len > 0 and !std.ascii.isAlphabetic(partial[0]) and partial[0] != '_') {
         return .none;
     }
 
@@ -411,9 +407,6 @@ fn callContextBefore(text: []const u8, scan_from: usize) ?CallContext {
         } else break;
     }
     if (name_start == name_end) return null;
-    // Builtin namespace: callables are spelled `@name`. Pull the `@` in so
-    // the extracted name matches `all_callable_names`.
-    if (name_start > 0 and text[name_start - 1] == '@') name_start -= 1;
     const name = text[name_start..name_end];
     if (!isKnownCallable(name)) return null;
 

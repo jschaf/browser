@@ -212,7 +212,7 @@ pub const Host = struct {
 /// pieces of impedance matching:
 ///
 ///   1. Argument shape. Every tool call passes a single struct literal
-///      (`@goto(.{ .url = "https://x" })`), which becomes the JSON object
+///      (`goto(.{ .url = "https://x" })`), which becomes the JSON object
 ///      `lp.tools.call` expects. `extract` is the one twist — its struct
 ///      is the user's output schema, so we stringify it and rewrap as
 ///      `{ schema: "<json>" }`.
@@ -394,8 +394,8 @@ pub const Vm = struct {
                 const i = ast.fullIf(node) orelse return error.UnsupportedSyntax;
                 return self.evalIf(ast, i);
             },
-            .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
-                // Bare expression statement (e.g. `@goto(.{ .url = "…" });`).
+            .call_one, .call_one_comma, .call, .call_comma => {
+                // Bare expression statement (e.g. `goto(.{ .url = "…" });`).
                 _ = try self.evalExpr(ast, node);
                 return null;
             },
@@ -578,13 +578,12 @@ pub const Vm = struct {
                 try stringifyInto(arena, &out, rhs);
                 return .{ .string = try out.toOwnedSlice(arena) };
             },
-            .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
-                var buf: [2]Ast.Node.Index = undefined;
-                const params = ast.builtinCallParams(&buf, node) orelse return error.UnsupportedSyntax;
-                const tok_slice = ast.tokenSlice(ast.nodeMainToken(node));
-                // Tokens for builtins are spelled `@name`; strip the leading `@`.
-                if (tok_slice.len < 2 or tok_slice[0] != '@') return error.UnsupportedSyntax;
-                return try self.callHostFn(ast, tok_slice[1..], params);
+            .call_one, .call_one_comma, .call, .call_comma => {
+                var buf: [1]Ast.Node.Index = undefined;
+                const c = ast.fullCall(&buf, node) orelse return error.UnsupportedSyntax;
+                if (ast.nodeTag(c.ast.fn_expr) != .identifier) return error.UnsupportedSyntax;
+                const name = ast.tokenSlice(ast.nodeMainToken(c.ast.fn_expr));
+                return try self.callHostFn(ast, name, c.ast.params);
             },
             else => return error.UnsupportedSyntax,
         }
@@ -754,7 +753,7 @@ test "parseStatus: incomplete on open brace" {
 }
 
 test "parseStatus: incomplete on open paren" {
-    const outcome = try parseStatus(std.testing.allocator, "@goto(", null);
+    const outcome = try parseStatus(std.testing.allocator, "goto(", null);
     try std.testing.expect(outcome == .incomplete);
 }
 
@@ -1060,11 +1059,11 @@ test "Vm: HN-shaped script end-to-end" {
     };
 
     var script = try Script.parse(allocator,
-        \\@goto(.{ .url = "https://news.ycombinator.com" });
-        \\const stories = @extract(.{ .items = .{ .{ .selector = ".athing", .fields = .{ .title = ".t", .id = "@id" } } } });
+        \\goto(.{ .url = "https://news.ycombinator.com" });
+        \\const stories = extract(.{ .items = .{ .{ .selector = ".athing", .fields = .{ .title = ".t", .id = "@id" } } } });
         \\for (stories.items) |story| {
-        \\    @goto(.{ .url = "https://news.ycombinator.com/item?id=" ++ story.id });
-        \\    const comment = @extract(.{ .top = ".commtext" });
+        \\    goto(.{ .url = "https://news.ycombinator.com/item?id=" ++ story.id });
+        \\    const comment = extract(.{ .top = ".commtext" });
         \\    story.top_comment = comment.top;
         \\}
         \\return stories.items;
@@ -1143,7 +1142,7 @@ test "Vm: bad field access" {
 }
 
 test "Vm: getUrl host fn" {
-    var script = try Script.parse(std.testing.allocator, "const u = @getUrl(); return u;");
+    var script = try Script.parse(std.testing.allocator, "const u = getUrl(); return u;");
     defer script.deinit();
     var host = TestHost{};
     defer host.deinit(std.testing.allocator);
@@ -1206,7 +1205,7 @@ test "RealHost: goto + getUrl round-trip" {
 
     var host = RealHost{ .session = harness.session, .registry = &harness.registry };
 
-    var script = try Script.parse(testing.allocator, "return @getUrl();");
+    var script = try Script.parse(testing.allocator, "return getUrl();");
     defer script.deinit();
 
     var vm = Vm.init(testing.allocator, host.asHost());
@@ -1226,7 +1225,7 @@ test "RealHost: extract returns parsed object" {
 
     // The test page has `<button id="btn">Click Me</button>`; pull its text.
     var script = try Script.parse(testing.allocator,
-        \\const data = @extract(.{ .label = "#btn" });
+        \\const data = extract(.{ .label = "#btn" });
         \\return data;
     );
     defer script.deinit();

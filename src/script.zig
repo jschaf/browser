@@ -130,29 +130,28 @@ pub const driver_guidance =
     \\  `++` here is fully runtime: array ++ array yields an array;
     \\  otherwise both sides are stringified and joined (so `"id=" ++
     \\  story.id` and `"n=" ++ count` just work).
-    \\- Browser tools share the Zig-builtin namespace — every tool call is
-    \\  `@name(.{ ... })`: `@goto(.{ .url = "https://x" })`,
-    \\  `@click(.{ .selector = "#go" })`, `@extract(.{ .items = .{ .{
-    \\  .selector = ".row", .fields = .{ .title = "h2" } } } })`. The `@`
-    \\  prefix keeps the user's identifier space free.
-    \\- `@extract` returns an object you can field-access and assign into.
+    \\- Every tool takes a single struct literal — `goto(.{ .url = "https://x" })`,
+    \\  `click(.{ .selector = "#go" })`, `extract(.{ .items = .{ .{
+    \\  .selector = ".row", .fields = .{ .title = "h2" } } } })`. No
+    \\  positional shorthand.
+    \\- `extract` returns an object you can field-access and assign into.
     \\  Iteration + per-item enrichment is the canonical pattern:
     \\
-    \\      @goto(.{ .url = "https://news.ycombinator.com" });
-    \\      const stories = @extract(.{
+    \\      goto(.{ .url = "https://news.ycombinator.com" });
+    \\      const stories = extract(.{
     \\          .items = .{ .{ .selector = ".athing",
     \\              .fields = .{ .title = ".titleline > a", .id = "@id" } } },
     \\      });
     \\      for (stories.items) |story| {
-    \\          @goto(.{ .url = "https://news.ycombinator.com/item?id=" ++ story.id });
-    \\          const comment = @extract(.{ .top = ".commtext" });
+    \\          goto(.{ .url = "https://news.ycombinator.com/item?id=" ++ story.id });
+    \\          const comment = extract(.{ .top = ".commtext" });
     \\          story.top_comment = comment.top;
     \\      }
     \\      return stories.items;
     \\
-    \\- For anything outside that surface, drop into `@eval` with a JS
+    \\- For anything outside that surface, drop into `eval` with a JS
     \\  snippet — same as during the session, just spelled
-    \\  `@eval(.{ .script = "…" })` in the script.
+    \\  `eval(.{ .script = "…" })` in the script.
     \\
 ;
 

@@ -69,13 +69,12 @@ pub fn findField(self: Schema, key: []const u8) ?FieldEntry {
 // --- Module-level helpers ---
 
 fn find(schemas: []const Schema, name: []const u8) ?*const Schema {
-    const stripped = if (name.len > 0 and name[0] == '@') name[1..] else name;
-    if (std.meta.stringToEnum(BrowserTool, stripped)) |tool| {
+    if (std.meta.stringToEnum(BrowserTool, name)) |tool| {
         const idx = @intFromEnum(tool);
         if (idx < schemas.len) return &schemas[idx];
     }
     for (schemas) |*s| {
-        if (std.ascii.eqlIgnoreCase(s.tool_name, stripped)) return s;
+        if (std.ascii.eqlIgnoreCase(s.tool_name, name)) return s;
     }
     return null;
 }
