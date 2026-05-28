@@ -345,7 +345,10 @@ pub const Vm = struct {
                 const i = ast.fullIf(node) orelse return error.UnsupportedSyntax;
                 return self.evalIf(ast, i);
             },
-            else => return try self.evalExpr(ast, node),
+            else => return switch (try self.evalExpr(ast, node)) {
+                .null => null,
+                else => |v| v,
+            },
         }
     }
 
@@ -1198,6 +1201,37 @@ test "Vm: bad field access" {
     defer vm.deinit();
 
     try std.testing.expectError(error.BadFieldAccess, vm.run(&script));
+}
+
+test "Vm: bare expression statement returns its value" {
+    var script = try Script.parse(std.testing.allocator,
+        \\const x = 40;
+        \\x + 2
+    );
+    defer script.deinit();
+    var host = TestHost{};
+    defer host.deinit(std.testing.allocator);
+    var vm = Vm.init(std.testing.allocator, host.asHost());
+    defer vm.deinit();
+
+    const r = (try vm.run(&script)).?;
+    try std.testing.expectEqual(@as(i64, 42), r.integer);
+}
+
+test "Vm: null-returning call as bare stmt does not terminate the block" {
+    var script = try Script.parse(std.testing.allocator,
+        \\goto(.{ .url = "https://example.com" });
+        \\return 7;
+    );
+    defer script.deinit();
+    var host = TestHost{};
+    defer host.deinit(std.testing.allocator);
+    var vm = Vm.init(std.testing.allocator, host.asHost());
+    defer vm.deinit();
+
+    const r = (try vm.run(&script)).?;
+    try std.testing.expectEqual(@as(i64, 7), r.integer);
+    try std.testing.expectEqual(@as(usize, 1), host.gotos.items.len);
 }
 
 test "Vm: getUrl host fn" {
