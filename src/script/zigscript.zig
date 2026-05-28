@@ -1206,7 +1206,7 @@ test "Vm: bad field access" {
 test "Vm: bare expression statement returns its value" {
     var script = try Script.parse(std.testing.allocator,
         \\const x = 40;
-        \\x + 2
+        \\x + 2;
     );
     defer script.deinit();
     var host = TestHost{};
