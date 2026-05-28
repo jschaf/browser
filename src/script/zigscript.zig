@@ -345,12 +345,7 @@ pub const Vm = struct {
                 const i = ast.fullIf(node) orelse return error.UnsupportedSyntax;
                 return self.evalIf(ast, i);
             },
-            .call_one, .call_one_comma, .call, .call_comma => {
-                // Bare expression statement (e.g. `goto(.{ .url = "…" });`).
-                _ = try self.evalExpr(ast, node);
-                return null;
-            },
-            else => return error.UnsupportedSyntax,
+            else => return try self.evalExpr(ast, node),
         }
     }
 
@@ -497,6 +492,34 @@ pub const Vm = struct {
             },
             .equal_equal => return self.evalCompare(ast, node, .eq),
             .bang_equal => return self.evalCompare(ast, node, .ne),
+            .less_than => return self.evalNumCompare(ast, node, .lt),
+            .greater_than => return self.evalNumCompare(ast, node, .gt),
+            .less_or_equal => return self.evalNumCompare(ast, node, .le),
+            .greater_or_equal => return self.evalNumCompare(ast, node, .ge),
+            .add => return self.evalArith(ast, node, .add),
+            .sub => return self.evalArith(ast, node, .sub),
+            .mul => return self.evalArith(ast, node, .mul),
+            .div => return self.evalArith(ast, node, .div),
+            .mod => return self.evalArith(ast, node, .mod),
+            .bool_and, .bool_or => return self.evalBoolOp(ast, node),
+            .bool_not => {
+                const operand = ast.nodeData(node).node;
+                const v = try self.evalExpr(ast, operand);
+                if (v != .bool) return self.fail(node, "`!` operand must be bool", .{}, error.NotBoolean);
+                return .{ .bool = !v.bool };
+            },
+            .negation => {
+                const operand = ast.nodeData(node).node;
+                const v = try self.evalExpr(ast, operand);
+                if (v != .integer) return self.fail(node, "unary `-` operand must be integer", .{}, error.BadArgType);
+                return .{ .integer = -%v.integer };
+            },
+            .@"orelse" => {
+                const d = ast.nodeData(node).node_and_node;
+                const lhs = try self.evalExpr(ast, d[0]);
+                if (lhs != .null) return lhs;
+                return try self.evalExpr(ast, d[1]);
+            },
             .array_cat => {
                 const data = ast.nodeData(node).node_and_node;
                 const lhs = try self.evalExpr(ast, data[0]);
@@ -574,6 +597,60 @@ pub const Vm = struct {
         const rhs = try self.evalExpr(ast, d[1]);
         const equal = try valueEqual(lhs, rhs);
         return .{ .bool = if (op == .eq) equal else !equal };
+    }
+
+    const ArithOp = enum { add, sub, mul, div, mod };
+
+    fn evalArith(self: *Vm, ast: *const Ast, node: Ast.Node.Index, op: ArithOp) RuntimeError!Value {
+        const d = ast.nodeData(node).node_and_node;
+        const lhs = try self.evalExpr(ast, d[0]);
+        const rhs = try self.evalExpr(ast, d[1]);
+        if (lhs != .integer or rhs != .integer) return self.fail(node, "arithmetic operands must be integers", .{}, error.BadArgType);
+        const a = lhs.integer;
+        const b = rhs.integer;
+        const result: i64 = switch (op) {
+            .add => a +% b,
+            .sub => a -% b,
+            .mul => a *% b,
+            .div => blk: {
+                if (b == 0) return self.fail(node, "division by zero", .{}, error.BadArgType);
+                break :blk @divTrunc(a, b);
+            },
+            .mod => blk: {
+                if (b == 0) return self.fail(node, "modulo by zero", .{}, error.BadArgType);
+                break :blk @mod(a, b);
+            },
+        };
+        return .{ .integer = result };
+    }
+
+    const NumCmpOp = enum { lt, gt, le, ge };
+
+    fn evalNumCompare(self: *Vm, ast: *const Ast, node: Ast.Node.Index, op: NumCmpOp) RuntimeError!Value {
+        const d = ast.nodeData(node).node_and_node;
+        const lhs = try self.evalExpr(ast, d[0]);
+        const rhs = try self.evalExpr(ast, d[1]);
+        if (lhs != .integer or rhs != .integer) return self.fail(node, "comparison operands must be integers", .{}, error.BadArgType);
+        const a = lhs.integer;
+        const b = rhs.integer;
+        return .{ .bool = switch (op) {
+            .lt => a < b,
+            .gt => a > b,
+            .le => a <= b,
+            .ge => a >= b,
+        } };
+    }
+
+    fn evalBoolOp(self: *Vm, ast: *const Ast, node: Ast.Node.Index) RuntimeError!Value {
+        const tag = ast.nodeTag(node);
+        const d = ast.nodeData(node).node_and_node;
+        const lhs = try self.evalExpr(ast, d[0]);
+        if (lhs != .bool) return self.fail(d[0], "boolean operand must be bool", .{}, error.NotBoolean);
+        if (tag == .bool_and and !lhs.bool) return .{ .bool = false };
+        if (tag == .bool_or and lhs.bool) return .{ .bool = true };
+        const rhs = try self.evalExpr(ast, d[1]);
+        if (rhs != .bool) return self.fail(d[1], "boolean operand must be bool", .{}, error.NotBoolean);
+        return .{ .bool = rhs.bool };
     }
 
     fn evalStructInit(self: *Vm, ast: *const Ast, si: Ast.full.StructInit) RuntimeError!Value {
@@ -940,6 +1017,71 @@ test "Vm: != comparison" {
 
     const r = (try vm.run(&script)).?;
     try std.testing.expectEqual(@as(i64, 1), r.integer);
+}
+
+test "Vm: arithmetic + numeric comparison" {
+    var script = try Script.parse(std.testing.allocator,
+        \\const a = 7 + 3 * 2;
+        \\const b = 20 - a;
+        \\var ok = 0;
+        \\if (a > b and b >= 0 and a <= 13) { ok = a; }
+        \\return ok;
+    );
+    defer script.deinit();
+    var host = TestHost{};
+    defer host.deinit(std.testing.allocator);
+    var vm = Vm.init(std.testing.allocator, host.asHost());
+    defer vm.deinit();
+
+    const r = (try vm.run(&script)).?;
+    try std.testing.expectEqual(@as(i64, 13), r.integer);
+}
+
+test "Vm: division and modulo by zero error" {
+    var script = try Script.parse(std.testing.allocator, "return 1 / 0;");
+    defer script.deinit();
+    var host = TestHost{};
+    defer host.deinit(std.testing.allocator);
+    var vm = Vm.init(std.testing.allocator, host.asHost());
+    defer vm.deinit();
+
+    try std.testing.expectError(error.BadArgType, vm.run(&script));
+    try std.testing.expect(vm.error_msg != null);
+}
+
+test "Vm: boolean operators short-circuit" {
+    var script = try Script.parse(std.testing.allocator,
+        \\var hits = 0;
+        \\if (true or unknown_ident) { hits = 1; }
+        \\if (false and unknown_ident) { hits = 99; }
+        \\if (!false) { hits = hits + 10; }
+        \\return hits;
+    );
+    defer script.deinit();
+    var host = TestHost{};
+    defer host.deinit(std.testing.allocator);
+    var vm = Vm.init(std.testing.allocator, host.asHost());
+    defer vm.deinit();
+
+    const r = (try vm.run(&script)).?;
+    try std.testing.expectEqual(@as(i64, 11), r.integer);
+}
+
+test "Vm: orelse falls back when lhs is null" {
+    var script = try Script.parse(std.testing.allocator,
+        \\const a = null;
+        \\const b = "kept";
+        \\return .{ .x = a orelse "fallback", .y = b orelse "unused" };
+    );
+    defer script.deinit();
+    var host = TestHost{};
+    defer host.deinit(std.testing.allocator);
+    var vm = Vm.init(std.testing.allocator, host.asHost());
+    defer vm.deinit();
+
+    const r = (try vm.run(&script)).?;
+    try std.testing.expectEqualStrings("fallback", r.object.get("x").?.string);
+    try std.testing.expectEqualStrings("kept", r.object.get("y").?.string);
 }
 
 test "Vm: HN-shaped script end-to-end" {

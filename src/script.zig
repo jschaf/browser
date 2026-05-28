@@ -119,29 +119,77 @@ pub const driver_guidance =
     \\  browser). If you must goto Google manually, append `&hl=en&gl=us` to
     \\  bypass localized consent pages.
     \\
-    \\Saving the replay artifact:
-    \\- When you're done, call `saveScript({path, content})` with a Zig
-    \\  program that would reproduce the same answer if run later by
-    \\  `lp run <path>`. Use the `.zs` extension (zigscript) — these
-    \\  files are a Zig-DSL subset, not valid Zig source. The content
+    \\Writing the `.zs` replay script (saveScript):
+    \\- When you're done, call `saveScript({path, content})` with a
+    \\  zigscript program that would reproduce the same answer if run
+    \\  later by `lp run <path>`. Use the `.zs` extension. The content
     \\  is parse-validated; on syntax error the file is not written and
     \\  you'll get the parser diagnostics back.
-    \\- The DSL is a subset of Zig run by a small interpreter: `const`/`var`
-    \\  declarations, anonymous struct literals (`.{ .key = value }`) and
-    \\  array literals (`.{ a, b, c }`), array indexing/slicing (`arr[i]`,
-    \\  `arr[0..n]` — `end` past the array length clamps), `for (slice)
-    \\  |item| { … }` loops (the payload binds by reference — `item.x = y`
-    \\  persists into the source array), `if`/`else`, `return expr;`,
-    \\  member access, and `++` for concat at runtime. Unlike real Zig,
-    \\  `++` here is fully runtime: array ++ array yields an array;
-    \\  otherwise both sides are stringified and joined (so `"id=" ++
-    \\  story.id` and `"n=" ++ count` just work).
-    \\- Every tool takes a single struct literal — `goto(.{ .url = "https://x" })`,
-    \\  `click(.{ .selector = "#go" })`, `extract(.{ .items = .{ .{
-    \\  .selector = ".row", .fields = .{ .title = "h2" } } } })`. No
-    \\  positional shorthand.
-    \\- `extract` returns an object you can field-access and assign into.
-    \\  Iteration + per-item enrichment is the canonical pattern:
+    \\- Zigscript looks like Zig but is a *small interpreted subset*.
+    \\  Anything outside the cheatsheet below is a SyntaxError or
+    \\  UnsupportedSyntax at runtime.
+    \\
+    \\Cheatsheet — what works:
+    \\- Declarations: `const x = expr;`, `var x = expr;`. Reassign with
+    \\  `x = newExpr;`.
+    \\- Anonymous struct literal: `.{ .key = value, .other = 1 }`.
+    \\- Anonymous array literal: `.{ a, b, c }`.
+    \\- Indexing/slicing: `arr[i]`, `arr[start..end]`, `arr[start..]`.
+    \\  `end` past the array length clamps (so `arr[0..5]` on a 3-item
+    \\  array yields 3 items, never errors).
+    \\- `for (slice) |item| { … }` — single input only. Payload binds by
+    \\  reference: `item.field = value;` mutates the source array.
+    \\- `if (cond) { … } else { … }` — STATEMENT form only. Cannot be
+    \\  used as an expression (`const x = if (…) a else b;` does NOT
+    \\  work).
+    \\- Arithmetic: `+`, `-`, `*`, `/`, `%` (integers only; wrapping;
+    \\  `/` and `%` error on zero divisor). Unary `-` negates.
+    \\- Comparison: `==`, `!=` (any type); `<`, `>`, `<=`, `>=`
+    \\  (integers only).
+    \\- Boolean: `and`, `or`, `!` (short-circuiting; operands must be
+    \\  bool).
+    \\- `orelse`: `lhs orelse rhs` returns `lhs` unless it's `null`, then
+    \\  `rhs`. Pairs well with `extract` returning `null` for unmatched
+    \\  fields: `const title = res.title orelse "untitled";`.
+    \\- Concatenation/stringification: `++`. Runtime here (unlike real
+    \\  Zig): `arr ++ arr` returns a new array; mixed/non-array operands
+    \\  are stringified and joined (`"id=" ++ story.id`, `"n=" ++ count`).
+    \\- Member access: `obj.field`. Field assignment: `obj.field = value;`.
+    \\- `return expr;` to send the final value back to `lp run`.
+    \\- Literals: integer (`42`, no floats), string (`"..."`), `true`,
+    \\  `false`, `null`.
+    \\- Tool calls: every tool takes ONE anonymous-struct argument.
+    \\  `goto(.{ .url = "..." })`, `click(.{ .selector = "#go" })`,
+    \\  `fill(.{ .selector = "#u", .value = "$LP_USERNAME" })`.
+    \\
+    \\Does NOT work — don't reach for these:
+    \\- `while`, `break`, `continue`, `switch`.
+    \\- `try`, `catch`, error unions, `errdefer`. Errors abort the script.
+    \\- Function declarations (`fn ...`). No user-defined functions.
+    \\- Multi-input `for`, range `for (0..n)`, indexed `for (xs, 0..)
+    \\  |x, i|`.
+    \\- Typed struct literals (`Foo{ ... }`). Only `.{ ... }` works.
+    \\- Floats, `comptime`, generics, imports.
+    \\- `if` as an expression. Use a `var` initialised in both branches.
+    \\- Compound assignment (`+=`, `-=`, …). Use `x = x + 1;`.
+    \\
+    \\Common mistakes to avoid:
+    \\- `goto("https://x")` — WRONG. Tool calls need the struct
+    \\  literal: `goto(.{ .url = "https://x" })`.
+    \\- `"x=" + n` — WRONG. `+` is integer-only. Use `"x=" ++ n` for
+    \\  string building (zigscript's `++` auto-stringifies non-arrays).
+    \\- `.{ .selector = ".row" }` vs `.{ .{ .selector = ".row" } }`:
+    \\  the first is one schema, the second is an array containing one
+    \\  schema. `extract`'s array-of-elements fields use the second
+    \\  shape: `.items = .{ .{ .selector = ".row", .fields = ... } }`.
+    \\- Don't include inspection tools (`tree`, `markdown`, `nodeDetails`,
+    \\  `findElement`, `html`) in the saved `.zs` — they help you write
+    \\  the script during the session but contribute nothing on replay.
+    \\  Keep only `goto` / `click` / `fill` / `scroll` / `hover` /
+    \\  `press` / `selectOption` / `setChecked` / `waitForSelector` /
+    \\  `extract` / `eval`.
+    \\
+    \\Canonical pattern — iterate + per-item enrichment:
     \\
     \\      goto(.{ .url = "https://news.ycombinator.com" });
     \\      const stories = extract(.{
@@ -155,9 +203,9 @@ pub const driver_guidance =
     \\      }
     \\      return stories.items;
     \\
-    \\- For anything outside that surface, drop into `eval` with a JS
-    \\  snippet — same as during the session, just spelled
-    \\  `eval(.{ .script = "…" })` in the script.
+    \\For anything outside this surface, drop into `eval` with a JS
+    \\snippet — same as during the session, just spelled
+    \\`eval(.{ .script = "…" })` in the script.
     \\
 ;
 
