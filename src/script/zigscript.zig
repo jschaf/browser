@@ -781,6 +781,34 @@ test "parseStatus: syntax_error on real malformed input" {
     try std.testing.expect(outcome == .syntax_error);
 }
 
+test "hacker news script parses" {
+    var script = try Script.parse(std.testing.allocator,
+        \\goto(.{ .url = "https://news.ycombinator.com" });
+        \\
+        \\const top = extract(.{ .{
+        \\    .selector = ".athing",
+        \\    .limit = 5,
+        \\    .fields = .{
+        \\        .id    = .{ .selector = "", .attr = "id" },
+        \\        .title = ".titleline > a",
+        \\        .url   = .{ .selector = ".titleline > a", .attr = "href" },
+        \\    },
+        \\} });
+        \\
+        \\for (top) |story| {
+        \\    goto(.{ .url = "https://news.ycombinator.com/item?id=" ++ story.id });
+        \\    story.top_comments = extract(.{ .{
+        \\        .selector = ".comtr",
+        \\        .limit = 3,
+        \\        .fields = .{ .user = ".hnuser", .text = ".commtext" },
+        \\    } });
+        \\}
+        \\
+        \\return top;
+    );
+    defer script.deinit();
+}
+
 test "Vm: return literal" {
     var script = try Script.parse(std.testing.allocator, "return \"hello\";");
     defer script.deinit();
