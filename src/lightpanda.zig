@@ -231,23 +231,21 @@ pub fn runScript(app: *App, browser: *Browser, path: []const u8, writer: *std.Io
     defer vm.deinit();
 
     const result = vm.run(&parsed) catch |err| {
-        if (err == error.HostCallFailed) {
-            log.fatal(.app, "script error", .{
-                .err = err,
-                .path = path,
-                .reason = host.last_error_text orelse "host call failed",
-            });
-        } else if (vm.error_node) |n| {
+        const msg = if (err == error.HostCallFailed)
+            host.last_error_text orelse "host call failed"
+        else
+            vm.error_msg orelse @errorName(err);
+        if (vm.error_node) |n| {
             const loc = parsed.nodeLocation(n);
             log.fatal(.app, "script error", .{
                 .err = err,
                 .path = path,
                 .line = loc.line,
                 .col = loc.column,
-                .msg = vm.error_msg orelse "",
+                .msg = msg,
             });
         } else {
-            log.fatal(.app, "script error", .{ .err = err, .path = path });
+            log.fatal(.app, "script error", .{ .err = err, .path = path, .msg = msg });
         }
         return err;
     };

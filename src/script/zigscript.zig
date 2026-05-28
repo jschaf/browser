@@ -216,9 +216,9 @@ pub const RealHost = struct {
 pub fn coerceArgs(arena: std.mem.Allocator, tool: BrowserTool, args: []const Value) RuntimeError!?Value {
     if (args.len == 0) return null;
     if (args.len != 1) return error.BadArgCount;
-    if (args[0] != .object) return error.BadArgType;
 
     if (tool == .extract) {
+        if (args[0] != .object and args[0] != .array) return error.BadArgType;
         var aw: std.Io.Writer.Allocating = .init(arena);
         std.json.Stringify.value(args[0], .{}, &aw.writer) catch return error.BadArgType;
         var obj: std.json.ObjectMap = .init(arena);
@@ -226,6 +226,7 @@ pub fn coerceArgs(arena: std.mem.Allocator, tool: BrowserTool, args: []const Val
         return Value{ .object = obj };
     }
 
+    if (args[0] != .object) return error.BadArgType;
     return args[0];
 }
 
@@ -550,7 +551,7 @@ pub const Vm = struct {
                 const c = ast.fullCall(&buf, node) orelse return error.UnsupportedSyntax;
                 if (ast.nodeTag(c.ast.fn_expr) != .identifier) return error.UnsupportedSyntax;
                 const name = ast.tokenSlice(ast.nodeMainToken(c.ast.fn_expr));
-                return try self.callHostFn(ast, name, c.ast.params);
+                return try self.callHostFn(ast, node, name, c.ast.params);
             },
             else => return error.UnsupportedSyntax,
         }
@@ -683,13 +684,15 @@ pub const Vm = struct {
         return .{ .array = arr };
     }
 
-    fn callHostFn(self: *Vm, ast: *const Ast, name: []const u8, params: []const Ast.Node.Index) RuntimeError!Value {
+    fn callHostFn(self: *Vm, ast: *const Ast, call_node: Ast.Node.Index, name: []const u8, params: []const Ast.Node.Index) RuntimeError!Value {
         const arena = self.arena.allocator();
         const args = try arena.alloc(Value, params.len);
         for (params, 0..) |p, i| {
             args[i] = try self.evalExpr(ast, p);
         }
-        return self.host.callFn(self.host.context, arena, name, args);
+        return self.host.callFn(self.host.context, arena, name, args) catch |err| {
+            return self.fail(call_node, "in `{s}` call: {s}", .{ name, @errorName(err) }, err);
+        };
     }
 };
 

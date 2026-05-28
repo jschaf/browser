@@ -599,7 +599,7 @@ pub fn extract(
     schema_json: []const u8,
 ) ToolError!ToolResult {
     const trimmed = std.mem.trim(u8, schema_json, &std.ascii.whitespace);
-    if (trimmed.len == 0 or trimmed[0] != '{') return error.InvalidParams;
+    if (trimmed.len == 0 or (trimmed[0] != '{' and trimmed[0] != '[')) return error.InvalidParams;
     const valid = try std.json.validate(arena, schema_json);
     if (!valid) return error.InvalidParams;
 
