@@ -170,11 +170,15 @@ pub const Tool = enum {
                 \\  [{"selector":"<sel>","attr":"<name>"}] → every match's attribute (string[])
                 \\  [{"selector":"<sel>","fields":{…}}]    → array of objects, fields resolved relative to each match
                 \\
+                \\Object-form array entries also accept `"limit": N` to stop the extractor after the first N matches (useful for listings — extract top 10 without walking the whole page).
+                \\
+                \\Top-level schema may be either an object (named-fields output) or an array (list output — no wrapper key needed).
+                \\
                 \\Examples (schema → result):
                 \\  {"karma": "#karma"} → {"karma":"42"}
                 \\  {"items": [".story .title"]} → {"items":["Title 1","Title 2"]}
+                \\  [{"selector":".athing","limit":10,"fields":{"title":".titleline"}}] → […up to 10…]
                 \\  {"links": [{"selector":"a.title","attr":"href"}]} → {"links":["/a","/b"]}
-                \\  {"stories": [{"selector":".athing","fields":{"title":".titleline","rank":".rank"}}]} → {"stories":[{"title":"Foo","rank":"1"}]}
                 ,
                 .input_schema = minify(
                     \\{
@@ -628,12 +632,15 @@ const schema_walker_prefix =
     \\      if (typeof inner === 'string') {
     \\        return Array.from(el.querySelectorAll(inner)).map(function(m){ return m.textContent.trim(); });
     \\      }
-    \\      return Array.from(el.querySelectorAll(inner.selector)).map(function(m){ return valueOf(m, inner); });
+    \\      let matches = Array.from(el.querySelectorAll(inner.selector));
+    \\      if (typeof inner.limit === 'number' && inner.limit >= 0) matches = matches.slice(0, inner.limit);
+    \\      return matches.map(function(m){ return valueOf(m, inner); });
     \\    }
     \\    const t = v.selector ? el.querySelector(v.selector) : el;
     \\    if (!t) return null;
     \\    return valueOf(t, v);
     \\  }
+    \\  if (Array.isArray(schema)) return ext(document, schema);
     \\  const out = {};
     \\  for (const k in schema) {
     \\    out[k] = ext(document, schema[k]);
