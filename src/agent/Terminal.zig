@@ -47,8 +47,12 @@ pub const ansi = struct {
     pub const yellow = "\x1b[33m";
     pub const red = "\x1b[31m";
     pub const clear_eol = "\x1b[K";
-    pub const clear_line = "\x1b[2K";
-    pub const clear_below = "\x1b[0J";
+    pub const cursor_home = "\x1b[H";
+    pub const clear_screen = "\x1b[2J";
+    pub const hide_cursor = "\x1b[?25l";
+    pub const show_cursor = "\x1b[?25h";
+    pub const enter_alt_screen = "\x1b[?1049h";
+    pub const leave_alt_screen = "\x1b[?1049l";
 };
 
 const Verbosity = Config.AgentVerbosity;
@@ -757,6 +761,8 @@ const ChoiceState = struct {
     }
 };
 
+/// Raw mode plus the alternate screen for the fullscreen picker; `restore`
+/// undoes both, returning the user's original screen and cooked terminal.
 const RawTerminal = struct {
     original: std.posix.termios,
 
@@ -778,10 +784,12 @@ const RawTerminal = struct {
         raw.cc[@intFromEnum(std.c.V.MIN)] = 0;
         raw.cc[@intFromEnum(std.c.V.TIME)] = 1;
         try std.posix.tcsetattr(std.posix.STDIN_FILENO, .FLUSH, raw);
+        std.debug.print(ansi.enter_alt_screen ++ ansi.hide_cursor, .{});
         return .{ .original = original };
     }
 
     fn restore(self: *const RawTerminal) void {
+        std.debug.print(ansi.show_cursor ++ ansi.leave_alt_screen, .{});
         std.posix.tcsetattr(std.posix.STDIN_FILENO, .FLUSH, self.original) catch {};
     }
 };
@@ -792,52 +800,31 @@ fn promptInteractiveChoice(header: []const u8, items: []const []const u8, defaul
     if ((rows() orelse return error.NotInteractive) < 3) return error.NotInteractive;
 
     var raw = try RawTerminal.enable();
-    defer raw.restore();
+    errdefer raw.restore();
 
-    var state = ChoiceState.init(default);
     // Re-read the height every frame so resizing the terminal (or the font)
-    // between keystrokes resizes the window instead of garbling the redraw.
-    var prev_lines: usize = 0;
-    while (true) {
+    // between keystrokes resizes the window; the alt screen is wiped and
+    // repainted from scratch each frame, so nothing can drift.
+    var state = ChoiceState.init(default);
+    const idx = while (true) {
         const terminal_rows = @max(rows() orelse 3, 3);
         const visible = @min(items.len, terminal_rows - 2);
         state.scrollInto(visible, items.len);
-        renderChoice(header, items, default, &state, visible, prev_lines);
-        prev_lines = visible + 2;
+        renderChoice(header, items, default, &state, visible);
 
         const input = readChoiceInput() catch return error.UserCancelled;
-        if (input == .cancel) {
-            clearChoiceRender(prev_lines);
-            return error.UserCancelled;
-        }
-        if (state.apply(input, items.len)) |idx| {
-            clearChoiceRender(prev_lines);
-            std.debug.print("{s} {s}\r\n", .{ header, items[idx] });
-            return idx;
-        }
-    }
+        if (input == .cancel) return error.UserCancelled;
+        if (state.apply(input, items.len)) |i| break i;
+    };
+
+    raw.restore(); // leave the alt screen before echoing so the choice lands in scrollback
+    std.debug.print("{s} {s}\n", .{ header, items[idx] });
+    return idx;
 }
 
-fn clearChoiceRender(line_count: usize) void {
-    moveChoiceRenderStart(line_count);
-    std.debug.print(ansi.clear_below, .{});
-}
-
-fn moveChoiceRenderStart(line_count: usize) void {
-    if (line_count > 1) {
-        std.debug.print("\x1b[{d}F", .{line_count - 1});
-    } else {
-        std.debug.print("\r", .{});
-    }
-}
-
-fn renderChoice(header: []const u8, items: []const []const u8, default: ?usize, state: *const ChoiceState, visible: usize, prev_lines: usize) void {
-    // Rewind over the previous frame, then wipe it (and any rows a now-shorter
-    // frame leaves behind) before drawing.
-    if (prev_lines > 0) moveChoiceRenderStart(prev_lines);
-    std.debug.print(ansi.clear_below, .{});
+fn renderChoice(header: []const u8, items: []const []const u8, default: ?usize, state: *const ChoiceState, visible: usize) void {
     const max_cols = columns();
-    std.debug.print("{s}\r\n", .{header});
+    std.debug.print(ansi.cursor_home ++ ansi.clear_screen ++ "{s}\r\n", .{header});
     for (items[state.top..][0..visible], state.top..) |item, idx| {
         const on_row = idx == state.selected;
         const marker: []const u8 = if (on_row) ">" else " ";
