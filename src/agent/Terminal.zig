@@ -729,7 +729,7 @@ fn promptNumberedChoiceLine(header: []const u8, items: []const []const u8, defau
     return error.NoChoice;
 }
 
-const ChoiceInput = enum { up, down, enter, cancel, ignore };
+const ChoiceInput = enum { up, down, enter, cancel, tick, ignore };
 
 const ChoiceState = struct {
     selected: usize,
@@ -744,7 +744,7 @@ const ChoiceState = struct {
             .up => self.selected = if (self.selected == 0) item_count - 1 else self.selected - 1,
             .down => self.selected = (self.selected + 1) % item_count,
             .enter => return self.selected,
-            .cancel, .ignore => {},
+            .cancel, .tick, .ignore => {},
         }
         return null;
     }
@@ -802,19 +802,27 @@ fn promptInteractiveChoice(header: []const u8, items: []const []const u8, defaul
     var raw = try RawTerminal.enable();
     errdefer raw.restore();
 
-    // Re-read the height every frame so resizing the terminal (or the font)
-    // between keystrokes resizes the window; the alt screen is wiped and
-    // repainted from scratch each frame, so nothing can drift.
+    // Re-read the size every frame so resizing the terminal (or the font)
+    // reflows the window; repaint only when the frame actually differs, so the
+    // 100ms input poll can pick up resizes live without flickering on each tick.
     var state = ChoiceState.init(default);
+    const Frame = struct { selected: usize, top: usize, visible: usize, cols: ?u16 };
+    var shown: ?Frame = null;
     const idx = while (true) {
         const terminal_rows = @max(rows() orelse 3, 3);
         const visible = @min(items.len, terminal_rows - 2);
         state.scrollInto(visible, items.len);
-        renderChoice(header, items, default, &state, visible);
+        const frame: Frame = .{ .selected = state.selected, .top = state.top, .visible = visible, .cols = columns() };
+        if (shown == null or !std.meta.eql(shown.?, frame)) {
+            renderChoice(header, items, default, &state, visible);
+            shown = frame;
+        }
 
-        const input = readChoiceInput() catch return error.UserCancelled;
-        if (input == .cancel) return error.UserCancelled;
-        if (state.apply(input, items.len)) |i| break i;
+        switch (readChoiceInput() catch return error.UserCancelled) {
+            .cancel => return error.UserCancelled,
+            .tick, .ignore => {},
+            else => |input| if (state.apply(input, items.len)) |i| break i,
+        }
     };
 
     raw.restore(); // leave the alt screen before echoing so the choice lands in scrollback
@@ -849,24 +857,24 @@ fn truncateChoiceItem(item: []const u8, max_cols: ?u16, suffix_len: usize) struc
 }
 
 fn readChoiceInput() !ChoiceInput {
-    while (true) {
-        const ch = try readChoiceByte() orelse continue;
-        return switch (ch) {
-            3, 4, 27 => esc: {
-                if (ch != 27) break :esc .cancel;
-                const b1 = try readChoiceByte() orelse break :esc .cancel;
-                if (b1 != '[' and b1 != 'O') break :esc .cancel;
-                const b2 = try readChoiceByte() orelse break :esc .cancel;
-                break :esc switch (b2) {
-                    'A' => .up,
-                    'B' => .down,
-                    else => .ignore,
-                };
-            },
-            '\r', '\n' => .enter,
-            else => .ignore,
-        };
-    }
+    // No byte within the poll window is a tick, letting the caller re-check the
+    // terminal size; a lone ESC (no sequence bytes follow) cancels.
+    const ch = try readChoiceByte() orelse return .tick;
+    return switch (ch) {
+        3, 4, 27 => esc: {
+            if (ch != 27) break :esc .cancel;
+            const b1 = try readChoiceByte() orelse break :esc .cancel;
+            if (b1 != '[' and b1 != 'O') break :esc .cancel;
+            const b2 = try readChoiceByte() orelse break :esc .cancel;
+            break :esc switch (b2) {
+                'A' => .up,
+                'B' => .down,
+                else => .ignore,
+            };
+        },
+        '\r', '\n' => .enter,
+        else => .ignore,
+    };
 }
 
 fn readChoiceByte() !?u8 {
